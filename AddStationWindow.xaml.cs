@@ -8,6 +8,24 @@ public partial class AddStationWindow : Window
     public AddStationWindow(){InitializeComponent();}
     private void HeaderDrag(object sender, MouseButtonEventArgs e){if(e.LeftButton==MouseButtonState.Pressed){try{DragMove();}catch(InvalidOperationException){}}}
     private void WindowCloseClick(object sender,RoutedEventArgs e)=>DialogResult=false;
-    private void AddClick(object sender,RoutedEventArgs e){if(StationName.Length==0){MessageBox.Show("Введите название станции.");return;}if(!Uri.TryCreate(StationUrl,UriKind.Absolute,out var uri)||!(uri.Scheme=="http"||uri.Scheme=="https")){MessageBox.Show("Введите полный адрес потока, начинающийся с http:// или https://.");return;}DialogResult=true;}
+    private void AddClick(object sender, RoutedEventArgs e)
+    {
+        if (StationName.Length == 0)
+        {
+            MessageBox.Show("Введите название станции или плейлиста.");
+            return;
+        }
+
+        if (YouTubePlaylistLink.TryGetPlaylistId(StationUrl, out _) ||
+            (Uri.TryCreate(StationUrl, UriKind.Absolute, out var uri) &&
+             (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) &&
+             !YouTubePlaylistLink.IsYouTubeUrl(StationUrl)))
+        {
+            DialogResult = true;
+            return;
+        }
+
+        MessageBox.Show("Укажите ссылку на HTTP(S)-поток радио или YouTube-плейлист со ссылкой list=. Одиночные видео не поддерживаются.");
+    }
     private void CancelClick(object sender,RoutedEventArgs e)=>DialogResult=false;
 }

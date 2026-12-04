@@ -42,12 +42,12 @@
         </StackPanel>
         <Button Content="×" Click="WindowCloseClick" Width="28" Height="28" HorizontalAlignment="Right" Background="Transparent" Foreground="{StaticResource Muted}" FontSize="20" Padding="0"/>
       </Grid>
-      <TextBlock Grid.Row="1" Text="Добавьте интернет-радио в свою библиотеку" Foreground="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center"/>
+      <TextBlock Grid.Row="1" Text="Добавьте интернет-радио или YouTube-плейлист" Foreground="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap"/>
       <TextBlock Grid.Row="2" Text="НАЗВАНИЕ" Foreground="{StaticResource Muted}" FontSize="10" FontWeight="Bold" VerticalAlignment="Bottom" Margin="2,0,0,4"/>
       <Border Grid.Row="3" Background="{StaticResource Surface}" BorderBrush="#303540" BorderThickness="1" CornerRadius="9" Padding="2">
         <TextBox x:Name="NameBox" VerticalContentAlignment="Center" FontSize="14"/>
       </Border>
-      <TextBlock Grid.Row="4" Text="URL ПОТОКА · HTTP ИЛИ HTTPS" Foreground="{StaticResource Muted}" FontSize="10" FontWeight="Bold" VerticalAlignment="Bottom" Margin="2,0,0,4"/>
+      <TextBlock Grid.Row="4" Text="URL ПОТОКА ИЛИ YOUTUBE-ПЛЕЙЛИСТА" Foreground="{StaticResource Muted}" FontSize="10" FontWeight="Bold" VerticalAlignment="Bottom" Margin="2,0,0,4"/>
       <Border Grid.Row="5" Background="{StaticResource Surface}" BorderBrush="#303540" BorderThickness="1" CornerRadius="9" Padding="2">
         <TextBox x:Name="UrlBox" VerticalContentAlignment="Center" FontSize="14"/>
       </Border>

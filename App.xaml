@@ -12,6 +12,7 @@
     <SolidColorBrush x:Key="MainText" Color="{StaticResource TextColor}"/>
     <SolidColorBrush x:Key="Muted" Color="{StaticResource MutedColor}"/>
     <SolidColorBrush x:Key="Accent" Color="{StaticResource AccentColor}"/>
+    <SolidColorBrush x:Key="NavigationSelected" Color="#263B36"/>
 
     <Style TargetType="Button">
       <Setter Property="Foreground" Value="{StaticResource MainText}"/>
