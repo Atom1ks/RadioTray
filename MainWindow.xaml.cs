@@ -1,0 +1,1940 @@
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Threading;
+using LibVLCSharp.Shared;
+using Microsoft.Win32;
+using Application = System.Windows.Application;
+using Button = System.Windows.Controls.Button;
+using ComboBox = System.Windows.Controls.ComboBox;
+using KeyEventArgs = System.Windows.Input.KeyEventArgs;
+using MessageBox = System.Windows.MessageBox;
+
+namespace RadioTray;
+
+public partial class MainWindow : Window
+{
+    private static readonly HttpClient DirectoryHttp = CreateDirectoryClient();
+    private static readonly HttpClient MetadataHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly string[] ApiFallbacks = ["de1.api.radio-browser.info", "de2.api.radio-browser.info", "nl1.api.radio-browser.info"];
+    private static readonly string[] PreferredTrackTitleKeys = ["songtitle", "song_title", "currenttrack", "current_track", "currenttracktitle", "current_track_title", "currentsong", "current_song", "nowplaying", "now_playing", "currentlyplaying", "currently_playing", "yp_currently_playing"];
+    private static readonly string[] FallbackTrackTitleKeys = ["tracktitle", "track_title", "trackname", "track_name", "songname", "song_name", "song", "track", "title"];
+    private static readonly string[] SpecificTrackTitleKeys = PreferredTrackTitleKeys
+        .Concat(FallbackTrackTitleKeys)
+        .Where(key => key is not ("title" or "track" or "song"))
+        .ToArray();
+    private static readonly HashSet<string> NormalizedTrackTitleKeys = SpecificTrackTitleKeys
+        .Select(NormalizeTrackTitleKey)
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly Regex HtmlTagPattern = new("<[^>]+>", RegexOptions.Compiled);
+    private static readonly Regex WhitespacePattern = new(@"\s+", RegexOptions.Compiled);
+    private static readonly Regex StreamIdentifierPattern = new(
+        @"^(?:rt|http|https|feed|stream|mount)[-_\/].*(?:mp3|aac|ogg|opus)?[-_]?(?:\d{2,4}|128|320)?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex WebAddressPattern = new(
+        @"^(?:https?://)?(?:www\.)?[\p{L}\d-]+(?:\.[\p{L}\d-]+)+(?:\:\d+)?(?:/[\p{L}\d./?&=%_-]*)?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex PlaceholderTrackPattern = new(
+        @"^(?:unknown|untitled|live stream|now playing|no information|неизвестно|без названия)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex StationAudioFormatPattern = new(
+        @"(?:aacp?|mp3|m3u8?|ogg|opus|flac|wma|m4a|wav)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex StationBitratePattern = new(
+        @"(?:64|96|128|160|192|256|320)\s*(?:kbps|kbit)?",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex MountAudioFormatPattern = new(
+        @"\.(?:aacp?|mp3|ogg|opus|m3u8?)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex MountBitratePattern = new(
+        @"(?:64|96|128|160|192|256|320)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex MetaTagPattern = new(
+        @"<meta\b[^>]*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex JsonLdScriptPattern = new(
+        @"<script\b(?=[^>]*\btype\s*=\s*(['""]?)application/ld\+json\1)[^>]*>(?<json>.*?)</script>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex VisibleTrackPattern = new(
+        @"(?:now\s*playing|currently\s*playing|current\s*track|сейчас\s*играет)\s*[:\-–]\s*(?<title>[^<\r\n]{2,200})",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex HtmlNameAttributePattern = new(
+        @"\bname\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)')",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex HtmlPropertyAttributePattern = new(
+        @"\bproperty\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)')",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex HtmlItempropAttributePattern = new(
+        @"\bitemprop\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)')",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex HtmlContentAttributePattern = new(
+        @"\bcontent\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)')",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex StreamTitlePattern = new(
+        "StreamTitle\\s*=\\s*(?:(['\"])(.*?)\\1|([^;]*))",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex IcecastMountSectionPattern = new(
+        @"Mount\s*Point\s*:?\s*(?<mount>/[^\s|]+)(?<section>.*?)(?=Mount\s*Point\s*:|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex IcecastCurrentSongPattern = new(
+        @"Current\s*Song\s*:\s*\|?\s*(?<title>.*?)(?=\s*\|\s*(?:Stream\s+Title|Stream\s+Description|Content\s+Type|Mount\s+Start|Peak\s+Listeners|Stream\s+Genre|Stream\s+URL)\s*:|\s+Mount\s+Point\s*:|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex TrackTitlePropertyPattern = new(
+        BuildTrackTitlePropertyPattern(),
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly HashSet<string> StreamFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".aac", ".aacp", ".mp3", ".m3u", ".m3u8", ".pls", ".ogg", ".opus", ".flac", ".wma", ".m4a", ".wav"
+    };
+    private static readonly SemaphoreSlim DfmStationDirectorySemaphore = new(1, 1);
+    private static IReadOnlyList<DfmStationInfo>? dfmStationDirectory;
+    private sealed record DfmStationInfo(string Title, string Slug, string Url);
+    private static readonly JsonSerializerOptions StateJsonOptions = new() { WriteIndented = true };
+    private static readonly Regex AdvertisementPattern = new(
+        @"(?:\badvert(?:s|ising|isements?)?\b|\bads?\b|\bad[\s_-]*(?:break|spot|vert)\b|\bcommercial(?:s)?\b|\bsponsor(?:ed|ship)?\b|\bpromo(?:tions?)?\b|\bjingles?\b|\bsweepers?\b|\bstation[\s_-]*id\b|\bwerbung\b|\bpublicit[eé]\b|\breklam\p{L}*|реклам\p{L}*|коммерческ\p{L}*|спонсор\p{L}*|джингл\p{L}*|промо\p{L}*|заставк\p{L}*|объявлени\p{L}*)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private const int CatalogPageSize = 20;
+    private const int CurrentStationCatalogVersion = 1;
+    private const int WmHotkey = 0x0312;
+    private const int PlayPauseHotkeyId = 1;
+    private const int PreviousStationHotkeyId = 2;
+    private const int NextStationHotkeyId = 3;
+    private const int VolumeUpHotkeyId = 4;
+    private const int VolumeDownHotkeyId = 5;
+    private const uint NoRepeatHotkeyModifier = 0x4000;
+    private const string DfmRemixesUrl = "https://hls-01-dfm.hostingradio.ru/dfmremixes/playlist.m3u8";
+    private readonly ObservableCollection<Station> stations = new();
+    private readonly List<Station> onlineStations = [];
+    private readonly string dataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadioTray", "stations.json");
+    private readonly DispatcherTimer searchTimer;
+    private readonly DispatcherTimer metadataTimer;
+    private readonly DispatcherTimer stateSaveTimer;
+    private readonly DispatcherTimer sleepTimer;
+    private readonly DispatcherTimer sleepFadeTimer;
+    private readonly HashSet<int> registeredHotkeyIds = [];
+    private HwndSource? hotkeySource;
+    private IntPtr hotkeyHandle;
+    private RadioTrayIcon? tray;
+    private LibVLC? vlc;
+    private MediaPlayer? player;
+    private Media? currentMedia;
+    private Task<(LibVLC Library, MediaPlayer Player)>? playerInitTask;
+    private Task<IReadOnlyList<string>>? apiServersTask;
+    private CancellationTokenSource? searchCancellation;
+    private CancellationTokenSource? icyCancellation;
+    private RadioPreferences preferences = new();
+    private string? currentUrl;
+    private int stationCatalogVersion;
+    private bool exiting;
+    private bool stateLoadFailed;
+    private bool stateSaveWarningShown;
+    private bool favoritesOnly;
+    private bool isOnlineSearch;
+    private bool isCompactMode;
+    private bool rebuildingStationList;
+    private bool hasNextCatalogPage;
+    private bool isLoadingCatalogPage;
+    private int catalogRequestVersion;
+    private int catalogOffset;
+    private Station? selectedStation;
+    private string? currentStationName;
+    private Station? lastPlayedStation;
+    private string? lastTrackMetadata;
+    private bool lastTrackMetadataFromPrimarySource;
+    private string? lastAdMetadata;
+    private long lastIcyMetadataTicks;
+    private DateTime mediaMetadataHoldUntilUtc = DateTime.MinValue;
+    private bool advertisementBreak;
+    private bool advertisementBreakFromStream;
+    private bool sleepFadeActive;
+    private DateTime sleepTimerEndsAtUtc = DateTime.MinValue;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        searchTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(450) };
+        searchTimer.Tick += async (_, _) => { searchTimer.Stop(); await SearchOnlineAsync(); };
+        metadataTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+        metadataTimer.Tick += (_, _) => RefreshTrackMetadata(currentMedia);
+        sleepTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+        sleepTimer.Tick += SleepTimerTick;
+        sleepFadeTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+        sleepFadeTimer.Tick += SleepFadeTimerTick;
+        stateSaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(300) };
+        stateSaveTimer.Tick += (_, _) => { stateSaveTimer.Stop(); SaveState(); };
+        LoadState();
+        UpdateVolumeIcon(VolumeSlider.Value);
+        tray = new RadioTrayIcon(this, () => preferences);
+        BuildStationList();
+        UpdateCatalogControls();
+
+        var savedStation = stations.FirstOrDefault(x => x.Url == currentUrl) ?? (lastPlayedStation?.Url == currentUrl ? lastPlayedStation : null);
+        if (savedStation != null)
+        {
+            selectedStation = savedStation;
+            NowPlaying.Text = savedStation.Name;
+            PlaybackStatus.Text = "ПОСЛЕДНЯЯ СТАНЦИЯ";
+        }
+        StationList.SelectedItem = null;
+
+        SourceInitialized += (_, _) =>
+        {
+            var area = SystemParameters.WorkArea;
+            Left = Math.Max(area.Left, area.Right - Width - 20 - area.Width * 0.05);
+            Top = area.Bottom - Height - 20;
+            hotkeyHandle = new WindowInteropHelper(this).Handle;
+            hotkeySource = HwndSource.FromHwnd(hotkeyHandle);
+            hotkeySource?.AddHook(GlobalHotkeyHook);
+            if (!RegisterGlobalHotkeys())
+                System.Diagnostics.Debug.WriteLine("Некоторые глобальные сочетания клавиш RadioTray уже заняты.");
+        };
+        StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) HideToTray(); };
+        Loaded += async (_, _) =>
+        {
+            _ = WarmPlayerAsync();
+            var args = Environment.GetCommandLineArgs().Skip(1).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (args.Contains("--minimized")) HideToTray();
+            if (args.Contains("--autoplay"))
+            {
+                var last = stations.FirstOrDefault(x => x.Url == currentUrl) ?? stations.FirstOrDefault();
+                if (last != null) await PlayStationAsync(last);
+            }
+        };
+    }
+
+    private async Task WarmPlayerAsync()
+    {
+        try { await EnsurePlayerAsync(); }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+    }
+
+    private static HttpClient CreateDirectoryClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RadioTray", "1.0"));
+        client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        return client;
+    }
+
+    private void LoadState()
+    {
+        try
+        {
+            if (File.Exists(dataPath))
+            {
+                using var stateFile = File.OpenRead(dataPath);
+                var state = JsonSerializer.Deserialize<SavedState>(stateFile);
+                if (state?.Stations != null) foreach (var station in state.Stations) stations.Add(station);
+                stationCatalogVersion = state?.StationCatalogVersion ?? 0;
+                currentUrl = state?.CurrentUrl;
+                lastPlayedStation = state?.LastStation;
+                preferences = state?.Preferences ?? new RadioPreferences { StartWithWindows = IsStartupEnabled() };
+                if (state?.Preferences is { } oldTraySettings && oldTraySettings.TrayClickSettingsVersion < 2)
+                {
+                    if (oldTraySettings.TrayClickSettingsVersion == 0)
+                        oldTraySettings.TrayRightClickAction = "Menu";
+                    oldTraySettings.TrayMiddleClickAction = "Menu";
+                    oldTraySettings.TrayClickSettingsVersion = 2;
+                    preferences = oldTraySettings;
+                }
+                VolumeSlider.Value = state?.Volume ?? 65;
+            }
+        }
+        catch (Exception ex)
+        {
+            stateLoadFailed = true;
+            System.Diagnostics.Debug.WriteLine($"Не удалось загрузить сохранённое состояние из '{dataPath}': {ex}");
+            MessageBox.Show($"Не удалось загрузить сохранённые станции и настройки. Файл оставлен без изменений:\n{dataPath}\n\nОшибка: {ex.Message}\n\nИзменения не будут сохранены, чтобы не перезаписать данные.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        if (stations.Count == 0)
+        {
+            stations.Add(new() { Name = "Radio Record — Remix", Url = "https://radiorecord.hostingradio.ru/rmx96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, remix" });
+            stations.Add(new() { Name = "Radio Record — Russian Mix", Url = "https://radiorecord.hostingradio.ru/rus96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, russian" });
+            stations.Add(new() { Name = "Radio Record — Record", Url = "https://radiorecord.hostingradio.ru/rr_main96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, pop" });
+            stations.Add(new() { Name = "Radio Record — Russian Hits", Url = "https://radiorecord.hostingradio.ru/russianhits96.aacp", Country = "Россия", CountryCode = "RU", Tags = "pop, russian" });
+            stations.Add(new() { Name = "Radio Record — Супердискотека 90-х", Url = "https://radiorecord.hostingradio.ru/sd9096.aacp", Country = "Россия", CountryCode = "RU", Tags = "90s, dance" });
+            stations.Add(new() { Name = "Radio Record — Trancemission", Url = "https://radiorecord.hostingradio.ru/tm96.aacp", Country = "Россия", CountryCode = "RU", Tags = "trance, electronic" });
+            stations.Add(new() { Name = "Radio Record — Megamix", Url = "https://radiorecord.hostingradio.ru/mix96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, electronic" });
+        }
+
+        if (stationCatalogVersion < CurrentStationCatalogVersion)
+        {
+            if (!stations.Any(x => string.Equals(x.Url, DfmRemixesUrl, StringComparison.OrdinalIgnoreCase)))
+                stations.Add(new() { Name = "DFM Remixes", Url = DfmRemixesUrl, Country = "Россия", CountryCode = "RU", Tags = "dance, remix, electronic" });
+            stationCatalogVersion = CurrentStationCatalogVersion;
+        }
+    }
+
+    private void SaveState()
+    {
+        if (stateLoadFailed) return;
+
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(dataPath)!);
+            var state = new SavedState
+            {
+                Stations = stations.ToList(), CurrentUrl = currentUrl, Volume = (int)VolumeSlider.Value,
+                Preferences = preferences, LastStation = lastPlayedStation, StationCatalogVersion = stationCatalogVersion
+            };
+            using var stateFile = File.Create(dataPath);
+            JsonSerializer.Serialize(stateFile, state, StateJsonOptions);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось сохранить состояние в '{dataPath}': {ex}");
+            if (stateSaveWarningShown) return;
+            stateSaveWarningShown = true;
+            MessageBox.Show($"Не удалось сохранить станции и настройки в файл:\n{dataPath}\n\nОшибка: {ex.Message}", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void BuildStationList(bool preserveScroll = false)
+    {
+        var oldScrollOffset = preserveScroll ? FindVisualChild<ScrollViewer>(StationList)?.VerticalOffset : null;
+        var preferredUrl = selectedStation?.Url ?? (isOnlineSearch ? null : currentUrl);
+        var query = SearchBox?.Text?.Trim() ?? "";
+        IEnumerable<Station> source;
+        Dictionary<string, Station>? savedByUrl = null;
+        if (isOnlineSearch)
+        {
+            savedByUrl = new Dictionary<string, Station>(StringComparer.OrdinalIgnoreCase);
+            foreach (var saved in stations)
+                if (!string.IsNullOrWhiteSpace(saved.Url)) savedByUrl.TryAdd(saved.Url, saved);
+
+            foreach (var online in onlineStations)
+            {
+                savedByUrl.TryGetValue(online.Url, out var saved);
+                online.IsInLibrary = saved != null;
+                online.Favorite = saved?.Favorite ?? false;
+            }
+            source = onlineStations;
+        }
+        else
+        {
+            foreach (var saved in stations) saved.IsInLibrary = true;
+            source = stations;
+        }
+        if (favoritesOnly)
+            source = isOnlineSearch
+                ? source.Where(x => savedByUrl!.TryGetValue(x.Url, out var saved) && saved.Favorite)
+                : source.Where(x => x.Favorite);
+        else if (!isOnlineSearch && query.Length > 0)
+        {
+            var terms = NormalizeSearchText(query).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            source = source.Where(x => MatchesStationSearch(x, terms));
+        }
+
+        var visible = source.ToList();
+        foreach (var station in visible)
+        {
+            station.ShowFavoriteAction = isOnlineSearch;
+            station.ShowRemoveAction = !isOnlineSearch;
+        }
+        rebuildingStationList = true;
+        StationList.ItemsSource = null;
+        StationList.ItemsSource = visible;
+        selectedStation = visible.FirstOrDefault(x => x.Url == preferredUrl) ?? (isOnlineSearch ? null : visible.FirstOrDefault());
+        StationList.SelectedItem = selectedStation;
+        rebuildingStationList = false;
+
+        StationCount.Text = isOnlineSearch ? $"{visible.Count} найдено" : StationCountLabel(visible.Count);
+        CatalogStatus.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        StationList.Visibility = visible.Count == 0 ? Visibility.Hidden : Visibility.Visible;
+        CatalogFooterText.Text = isLoadingCatalogPage ? "Загружаю станции…" : hasNextCatalogPage ? "Прокрутите вниз, чтобы загрузить ещё" : "Все найденные станции загружены";
+        if (visible.Count == 0)
+        {
+            CatalogStatus.Text = isOnlineSearch
+                ? (favoritesOnly ? "В избранном пока нет найденных станций" : "Введите название или выберите жанр")
+                : favoritesOnly ? "В избранное пока ничего не добавлено" : "Откройте каталог и дважды нажмите на станцию, чтобы добавить её";
+        }
+        if (oldScrollOffset is double offset)
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => FindVisualChild<ScrollViewer>(StationList)?.ScrollToVerticalOffset(offset)));
+    }
+
+    private static bool MatchesStationSearch(Station station, string[] terms)
+    {
+        if (terms.Length == 0) return true;
+        var searchable = NormalizeSearchText($"{station.Name} {station.Tags} {station.Country} {station.Language} {station.Url}");
+        return terms.All(term => searchable.Contains(term, StringComparison.Ordinal));
+    }
+
+    private static int GetStationSearchScore(Station station, string normalizedQuery, string[] terms)
+    {
+        if (normalizedQuery.Length == 0) return 0;
+        var name = NormalizeSearchText(station.Name);
+        if (name.Equals(normalizedQuery, StringComparison.Ordinal)) return 0;
+        if (name.StartsWith(normalizedQuery, StringComparison.Ordinal)) return 1;
+        if (name.Contains(normalizedQuery, StringComparison.Ordinal)) return 2;
+
+        if (terms.All(term => name.Contains(term, StringComparison.Ordinal))) return 3;
+        return MatchesStationSearch(station, terms) ? 4 : 5;
+    }
+
+    private static string NormalizeSearchText(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var decomposed = value.Normalize(NormalizationForm.FormD);
+        var normalized = new StringBuilder(decomposed.Length);
+        foreach (var character in decomposed)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark) continue;
+            if (char.IsLetterOrDigit(character)) normalized.Append(char.ToLowerInvariant(character));
+            else if (normalized.Length > 0 && normalized[^1] != ' ') normalized.Append(' ');
+        }
+        return normalized.ToString().Trim();
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (var index = 0; index < System.Windows.Media.VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            var child = System.Windows.Media.VisualTreeHelper.GetChild(parent, index);
+            if (child is T match) return match;
+            var nested = FindVisualChild<T>(child);
+            if (nested != null) return nested;
+        }
+        return null;
+    }
+
+    private void StationListScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (!isOnlineSearch || isLoadingCatalogPage || !hasNextCatalogPage) return;
+        if (e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 80 || e.ExtentHeight <= e.ViewportHeight)
+            _ = LoadMoreCatalogAsync();
+    }
+
+    private async Task LoadMoreCatalogAsync()
+    {
+        if (!isOnlineSearch || isLoadingCatalogPage || !hasNextCatalogPage) return;
+        await SearchOnlineAsync(append: true);
+    }
+
+    private void StationListSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (rebuildingStationList) return;
+        selectedStation = StationList.SelectedItem as Station;
+    }
+
+    private async void StationRowClick(object sender, MouseButtonEventArgs e)
+    {
+        if (FindVisualParent<Button>(e.OriginalSource as DependencyObject) != null) return;
+        if (sender is not FrameworkElement { DataContext: Station station }) return;
+        e.Handled = true;
+        selectedStation = station;
+        StationList.SelectedItem = station;
+        await PlayStationAsync(station);
+    }
+
+    private static T? FindVisualParent<T>(DependencyObject? element) where T : DependencyObject
+    {
+        while (element != null)
+        {
+            if (element is T match) return match;
+            element = System.Windows.Media.VisualTreeHelper.GetParent(element);
+        }
+        return null;
+    }
+
+    private void FavoriteStationClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: Station station }) return;
+        var saved = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
+        if (saved == null)
+        {
+            saved = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
+            stations.Add(saved);
+        }
+        saved.Favorite = !saved.Favorite;
+        station.Favorite = saved.Favorite;
+        station.IsInLibrary = true;
+        if (lastPlayedStation?.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase) == true) lastPlayedStation.Favorite = saved.Favorite;
+        SaveState(); BuildStationList();
+    }
+
+    private void RemoveStationClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: Station station }) return;
+        var saved = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
+        if (saved == null) return;
+        stations.Remove(saved);
+        if (currentUrl == saved.Url)
+        {
+            metadataTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
+            if (currentMedia != null) { currentMedia.MetaChanged -= MediaMetaChanged; currentMedia.Dispose(); currentMedia = null; }
+            currentUrl = null; currentStationName = null; lastPlayedStation = null; lastTrackMetadata = null; lastTrackMetadataFromPrimarySource = false; NowPlaying.Text = "Выберите станцию"; CurrentTrackText.Text = "Название песни появится здесь";
+            PlaybackStatus.Text = "ГОТОВО К ВОСПРОИЗВЕДЕНИЮ"; PlayButton.Content = "▶   Слушать";
+        }
+        selectedStation = null;
+        SaveState(); BuildStationList();
+    }
+
+    private static string StationCountLabel(int count)
+    {
+        var ending = count % 100 is >= 11 and <= 14 ? "станций" : (count % 10) switch { 1 => "станция", 2 or 3 or 4 => "станции", _ => "станций" };
+        return $"{count} {ending}";
+    }
+
+    private async Task EnsurePlayerAsync()
+    {
+        if (player != null) return;
+        playerInitTask ??= Task.Run(() =>
+        {
+            Core.Initialize();
+            var library = new LibVLC("--no-video", "--quiet");
+            var mediaPlayer = new MediaPlayer(library);
+            mediaPlayer.Playing += (_, _) => Dispatcher.BeginInvoke(() => { PlaybackStatus.Text = "В ЭФИРЕ"; PlayButton.Content = "❚❚   Пауза"; RefreshTrackMetadata(currentMedia); });
+            mediaPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(() => PlaybackStatus.Text = "Не удалось подключиться к потоку");
+            return (library, mediaPlayer);
+        });
+        try
+        {
+            var initialized = await playerInitTask;
+            vlc = initialized.Library;
+            player = initialized.Player;
+            ApplyPlayerVolume();
+        }
+        catch { playerInitTask = null; throw; }
+    }
+
+    private async Task PlayStationAsync(Station station)
+    {
+        var savedStation = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
+        lastPlayedStation = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Favorite = savedStation?.Favorite ?? station.Favorite, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
+        selectedStation = savedStation ?? station;
+        currentUrl = station.Url;
+        NowPlaying.Text = station.Name;
+        CurrentTrackText.Text = "Ожидание названия песни…";
+        PlayButton.Content = "◌   Запуск…";
+        PlaybackStatus.Text = "ПОДГОТОВКА ПРОИГРЫВАТЕЛЯ";
+        SaveState();
+        try
+        {
+            await EnsurePlayerAsync();
+            metadataTimer.Stop();
+            icyCancellation?.Cancel();
+            player!.Stop();
+            if (currentMedia != null)
+            {
+                currentMedia.MetaChanged -= MediaMetaChanged;
+                currentMedia.Dispose();
+            }
+            lastTrackMetadata = null;
+            lastTrackMetadataFromPrimarySource = false;
+            lastAdMetadata = null;
+            Interlocked.Exchange(ref lastIcyMetadataTicks, 0);
+            mediaMetadataHoldUntilUtc = DateTime.MinValue;
+            advertisementBreak = false;
+            advertisementBreakFromStream = false;
+            currentStationName = station.Name;
+            PlaybackStatus.Text = "ПОДКЛЮЧЕНИЕ К ЭФИРУ";
+            currentMedia = new Media(vlc!, new Uri(station.Url));
+            currentMedia.AddOption($":network-caching={preferences.NetworkBufferMs}");
+            currentMedia.MetaChanged += MediaMetaChanged;
+            player.Play(currentMedia);
+            ApplyPlayerVolume();
+            metadataTimer.Start();
+            StartIcyMetadataMonitor(station);
+            RefreshTrackMetadata(currentMedia);
+        }
+        catch (Exception ex)
+        {
+            PlaybackStatus.Text = "ОШИБКА ЗАПУСКА ПРОИГРЫВАТЕЛЯ";
+            PlayButton.Content = "▶   Повторить";
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+    }
+
+    public async void TogglePlayback()
+    {
+        if (player?.IsPlaying == true)
+        {
+            metadataTimer.Stop(); icyCancellation?.Cancel(); player.Pause(); PlayButton.Content = "▶   Продолжить"; PlaybackStatus.Text = "ПАУЗА"; return;
+        }
+        var station = selectedStation ?? (currentUrl != null ? stations.FirstOrDefault(x => x.Url == currentUrl) : stations.FirstOrDefault());
+        if (station != null) await PlayStationAsync(station);
+    }
+
+    private void PlayPauseClick(object sender, RoutedEventArgs e) => TogglePlayback();
+
+    public void StartSleepTimer(int minutes)
+    {
+        if (minutes <= 0) return;
+        StopSleepFade();
+        sleepTimerEndsAtUtc = DateTime.UtcNow.AddMinutes(minutes);
+        sleepTimer.Stop();
+        sleepTimer.Start();
+        UpdateSleepTimerText();
+    }
+
+    public void CancelSleepTimer()
+    {
+        sleepTimer.Stop();
+        sleepTimerEndsAtUtc = DateTime.MinValue;
+        StopSleepFade();
+        tray?.SetSleepTimerText(null);
+    }
+
+    private void SleepTimerTick(object? sender, EventArgs e)
+    {
+        var remaining = sleepTimerEndsAtUtc - DateTime.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+        {
+            FinishSleepTimer();
+            return;
+        }
+        if (preferences.SleepFadeOutSeconds > 0 && remaining.TotalSeconds <= preferences.SleepFadeOutSeconds)
+        {
+            if (!sleepFadeActive)
+            {
+                sleepFadeActive = true;
+                sleepFadeTimer.Start();
+            }
+            ApplyPlayerVolume();
+        }
+        else if (sleepFadeActive)
+            StopSleepFade();
+        UpdateSleepTimerText();
+    }
+
+    private void SleepFadeTimerTick(object? sender, EventArgs e)
+    {
+        var remaining = sleepTimerEndsAtUtc - DateTime.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+        {
+            FinishSleepTimer();
+            return;
+        }
+        if (preferences.SleepFadeOutSeconds <= 0 || remaining.TotalSeconds > preferences.SleepFadeOutSeconds)
+        {
+            StopSleepFade();
+            return;
+        }
+        ApplyPlayerVolume();
+    }
+
+    private void FinishSleepTimer()
+    {
+        CancelSleepTimer();
+        metadataTimer.Stop();
+        icyCancellation?.Cancel();
+        player?.Stop();
+        PlayButton.Content = "▶   Слушать";
+        PlaybackStatus.Text = "ТАЙМЕР СНА · ЭФИР ОСТАНОВЛЕН";
+    }
+
+    private void StopSleepFade()
+    {
+        sleepFadeTimer.Stop();
+        sleepFadeActive = false;
+        ApplyPlayerVolume();
+    }
+
+    private void ApplyPlayerVolume()
+    {
+        if (player == null) return;
+        var multiplier = 1d;
+        if (sleepFadeActive && preferences.SleepFadeOutSeconds > 0)
+            multiplier = Math.Clamp((sleepTimerEndsAtUtc - DateTime.UtcNow).TotalSeconds / preferences.SleepFadeOutSeconds, 0d, 1d);
+        player.Volume = (int)Math.Round(VolumeSlider.Value * multiplier);
+    }
+
+    private void UpdateSleepTimerText()
+    {
+        var remaining = sleepTimerEndsAtUtc - DateTime.UtcNow;
+        tray?.SetSleepTimerText($"{(int)remaining.TotalMinutes:00}:{remaining.Seconds:00}");
+    }
+
+    private void MediaMetaChanged(object? sender, MediaMetaChangedEventArgs e)
+    {
+        if (sender is not Media media) return;
+        Dispatcher.BeginInvoke(() => RefreshTrackMetadata(media));
+    }
+
+    private void RefreshTrackMetadata(Media? media)
+    {
+        if (media == null || !ReferenceEquals(media, currentMedia) || player?.IsPlaying != true) return;
+        try
+        {
+            var nowPlaying = NormalizeTrackTitle(media.Meta(MetadataType.NowPlaying));
+            var title = NormalizeTrackTitle(media.Meta(MetadataType.Title));
+            var artist = NormalizeTrackTitle(media.Meta(MetadataType.Artist));
+            string? track = null;
+            if (!IsUnusableTrackTitle(nowPlaying, currentStationName))
+                track = nowPlaying;
+            if (track == null && !string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(title))
+            {
+                var artistAndTitle = $"{artist} — {title}";
+                if (!IsUnusableTrackTitle(artistAndTitle, currentStationName)) track = artistAndTitle;
+            }
+            if (track == null && !IsUnusableTrackTitle(title, currentStationName))
+                track = title;
+            PublishTrack(currentStationName, track, playerUpdate: true);
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+    }
+
+    private void StartIcyMetadataMonitor(Station station)
+    {
+        icyCancellation?.Cancel();
+        icyCancellation?.Dispose();
+        icyCancellation = new CancellationTokenSource();
+        if (TryGetMetadataPageUri(station.Homepage, out var homepage))
+            _ = MonitorWebsiteMetadataAsync(station, homepage, icyCancellation.Token);
+        _ = MonitorIcecastStatusAsync(station, icyCancellation.Token);
+        _ = MonitorIcyMetadataAsync(station, icyCancellation.Token);
+        if (IsDfmStation(station))
+            _ = MonitorDfmMetadataAsync(station, icyCancellation.Token);
+    }
+
+    private static bool IsDfmStation(Station station)
+    {
+        if (Uri.TryCreate(station.Homepage, UriKind.Absolute, out var homepage) &&
+            (homepage.Host.Equals("dfm.ru", StringComparison.OrdinalIgnoreCase) || homepage.Host.EndsWith(".dfm.ru", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        return Uri.TryCreate(station.Url, UriKind.Absolute, out var streamUri) &&
+            streamUri.Host.Contains("dfm", StringComparison.OrdinalIgnoreCase) &&
+            streamUri.Host.EndsWith("hostingradio.ru", StringComparison.OrdinalIgnoreCase) &&
+            NormalizeStationName(station.Name).Contains("dfm", StringComparison.Ordinal);
+    }
+
+    private async Task MonitorDfmMetadataAsync(Station station, CancellationToken token)
+    {
+        DfmStationInfo? dfmStation = null;
+        while (!token.IsCancellationRequested && dfmStation == null)
+        {
+            var lookupFailed = false;
+            try { dfmStation = await FindDfmStationSlugAsync(station, token); }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex)
+            {
+                lookupFailed = true;
+                System.Diagnostics.Debug.WriteLine($"DFM station lookup failed for {station.Name}: {ex.Message}");
+            }
+
+            if (!lookupFailed) break;
+            try { await Task.Delay(TimeSpan.FromSeconds(30), token); }
+            catch (OperationCanceledException) { return; }
+        }
+
+        if (dfmStation == null)
+        {
+            System.Diagnostics.Debug.WriteLine($"DFM station was not matched: {station.Name} ({station.Url})");
+            return;
+        }
+
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                using var endpointTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                endpointTimeout.CancelAfter(TimeSpan.FromSeconds(8));
+                var endpoint = $"https://dfm.ru/api/n/legend?slug={Uri.EscapeDataString(dfmStation.Slug)}&limit=1";
+                using var response = await MetadataHttp.GetAsync(endpoint, endpointTimeout.Token);
+                response.EnsureSuccessStatusCode();
+                await using var stream = await response.Content.ReadAsStreamAsync(endpointTimeout.Token);
+                using var document = await JsonDocument.ParseAsync(stream, cancellationToken: endpointTimeout.Token);
+                var root = document.RootElement;
+                var tracks = TryGetPropertyIgnoreCase(root, "result", out var result) &&
+                    TryGetPropertyIgnoreCase(result, "data", out var data) && data.ValueKind == JsonValueKind.Array
+                    ? data.EnumerateArray().FirstOrDefault()
+                    : default;
+                if (tracks.ValueKind == JsonValueKind.Object)
+                {
+                    var artist = NormalizeTrackTitle(ReadStringProperty(tracks, "artist"));
+                    var title = NormalizeTrackTitle(ReadStringProperty(tracks, "title"));
+                    var metadata = NormalizeTrackTitle(ReadStringProperty(tracks, "metadata"));
+                    var track = !string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(title) &&
+                        !artist.Equals(title, StringComparison.OrdinalIgnoreCase)
+                        ? $"{artist} — {title}"
+                        : title ?? metadata;
+                    if (!IsUnusableTrackTitle(track, station.Name) && !IsUnusableTrackTitle(track, dfmStation.Title))
+                        PublishTrack(station.Name, track, streamUpdate: true, playerUpdate: true);
+                }
+            }
+            catch (OperationCanceledException) { if (token.IsCancellationRequested) return; }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"DFM metadata unavailable for {station.Name}: {ex.Message}"); }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(15), token); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private static async Task<DfmStationInfo?> FindDfmStationSlugAsync(Station station, CancellationToken token)
+    {
+        await DfmStationDirectorySemaphore.WaitAsync(token);
+        try
+        {
+            if (dfmStationDirectory == null)
+            {
+                using var endpointTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                endpointTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+                using var response = await MetadataHttp.GetAsync("https://dfm.ru/api/n/stations?", endpointTimeout.Token);
+                response.EnsureSuccessStatusCode();
+                await using var stream = await response.Content.ReadAsStreamAsync(endpointTimeout.Token);
+                using var document = await JsonDocument.ParseAsync(stream, cancellationToken: endpointTimeout.Token);
+                if (!TryGetPropertyIgnoreCase(document.RootElement, "result", out var result) ||
+                    !TryGetPropertyIgnoreCase(result, "data", out var data) || data.ValueKind != JsonValueKind.Array)
+                    return null;
+
+                var directory = new List<DfmStationInfo>();
+                foreach (var item in data.EnumerateArray())
+                {
+                    var title = ReadStringProperty(item, "title");
+                    var slug = ReadStringProperty(item, "slug");
+                    var url = ReadStringProperty(item, "url");
+                    if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(slug) && !string.IsNullOrWhiteSpace(url))
+                        directory.Add(new DfmStationInfo(title, slug, url));
+                }
+                dfmStationDirectory = directory;
+            }
+        }
+        finally { DfmStationDirectorySemaphore.Release(); }
+
+        var stationDirectory = dfmStationDirectory;
+        if (stationDirectory == null) return null;
+        var stationKeys = GetDfmStreamKeys(station.Url);
+        var stationName = NormalizeDfmStationLabel(station.Name);
+        DfmStationInfo? bestMatch = null;
+        var bestScore = 0;
+        foreach (var candidate in stationDirectory)
+        {
+            var score = 0;
+            if (Uri.TryCreate(candidate.Url, UriKind.Absolute, out var candidateUri))
+            {
+                var sharedStreamKeys = stationKeys.Intersect(GetDfmStreamKeys(candidateUri.AbsoluteUri), StringComparer.OrdinalIgnoreCase);
+                score = sharedStreamKeys.Select(key => 10_000 + key.Length).DefaultIfEmpty(0).Max();
+            }
+
+            var candidateName = NormalizeDfmStationLabel(candidate.Title);
+            if (stationName.Length >= 3 && candidateName.Length >= 3)
+            {
+                if (stationName.Equals(candidateName, StringComparison.Ordinal))
+                    score = Math.Max(score, 5_000 + stationName.Length);
+                else if (stationName.Length >= 5 && candidateName.Length >= 5 &&
+                    (stationName.Contains(candidateName, StringComparison.Ordinal) || candidateName.Contains(stationName, StringComparison.Ordinal)))
+                    score = Math.Max(score, 1_000 + Math.Min(stationName.Length, candidateName.Length));
+            }
+
+            if (score <= bestScore) continue;
+            bestScore = score;
+            bestMatch = candidate;
+        }
+
+        return bestMatch;
+    }
+
+    private static HashSet<string> GetDfmStreamKeys(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Select(NormalizeMountPath)
+            .Where(key => key.Length >= 3 && key is not ("master" or "playlist" or "stream" or "live"))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeDfmStationLabel(string value)
+    {
+        var normalized = NormalizeStationName(value);
+        return normalized.StartsWith("dfm", StringComparison.Ordinal) ? normalized[3..] : normalized;
+    }
+
+    private async Task MonitorWebsiteMetadataAsync(Station station, Uri homepage, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                using var endpointTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                endpointTimeout.CancelAfter(TimeSpan.FromSeconds(8));
+                using var response = await MetadataHttp.GetAsync(homepage, HttpCompletionOption.ResponseHeadersRead, endpointTimeout.Token);
+                response.EnsureSuccessStatusCode();
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (mediaType == null || mediaType.Contains("html", StringComparison.OrdinalIgnoreCase) ||
+                    mediaType.Contains("json", StringComparison.OrdinalIgnoreCase) || mediaType.Contains("javascript", StringComparison.OrdinalIgnoreCase))
+                {
+                    var page = await ReadLimitedTextAsync(response.Content, 1_048_576, endpointTimeout.Token);
+                    var track = page == null ? null : ExtractWebsiteTrack(page);
+                    if (!IsUnusableTrackTitle(track, station.Name))
+                        PublishTrack(station.Name, track, fallbackUpdate: true);
+                }
+            }
+            catch (OperationCanceledException) { if (token.IsCancellationRequested) return; }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Website metadata unavailable for {station.Name}: {ex.Message}"); }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(30), token); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private static bool TryGetMetadataPageUri(string? value, out Uri uri)
+    {
+        uri = null!;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var candidate = value.Trim();
+        if (!candidate.Contains("://", StringComparison.Ordinal)) candidate = $"https://{candidate}";
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var parsed) ||
+            (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps)) return false;
+        uri = parsed;
+        return true;
+    }
+
+    private static async Task<string?> ReadLimitedTextAsync(HttpContent content, int maximumBytes, CancellationToken token)
+    {
+        await using var stream = await content.ReadAsStreamAsync(token);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[8192];
+        while (buffer.Length <= maximumBytes)
+        {
+            var read = await stream.ReadAsync(chunk.AsMemory(), token);
+            if (read == 0) break;
+            if (buffer.Length + read > maximumBytes) return null;
+            await buffer.WriteAsync(chunk.AsMemory(0, read), token);
+        }
+
+        var encoding = Encoding.UTF8;
+        var charset = content.Headers.ContentType?.CharSet?.Trim('"');
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try { encoding = Encoding.GetEncoding(charset); }
+            catch (ArgumentException) { }
+        }
+        return encoding.GetString(buffer.ToArray());
+    }
+
+    private static string? ExtractWebsiteTrack(string page)
+    {
+        foreach (Match tag in MetaTagPattern.Matches(page))
+        {
+            var key = ReadHtmlAttribute(tag.Value, "name") ?? ReadHtmlAttribute(tag.Value, "property") ?? ReadHtmlAttribute(tag.Value, "itemprop");
+            if (!IsTrackTitleKey(key)) continue;
+            var value = ReadHtmlAttribute(tag.Value, "content");
+            if (!string.IsNullOrWhiteSpace(value)) return NormalizeTrackTitle(WebUtility.HtmlDecode(value));
+        }
+
+        foreach (Match script in JsonLdScriptPattern.Matches(page))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(WebUtility.HtmlDecode(script.Groups["json"].Value));
+                var currentTrack = PreferredTrackTitleKeys.Select(key => FindStringProperty(document.RootElement, key))
+                    .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+                if (!string.IsNullOrWhiteSpace(currentTrack)) return NormalizeTrackTitle(currentTrack);
+                var artistAndTitle = FindArtistAndTitle(document.RootElement);
+                if (!string.IsNullOrWhiteSpace(artistAndTitle)) return NormalizeTrackTitle(artistAndTitle);
+            }
+            catch (JsonException) { }
+        }
+
+        foreach (Match match in TrackTitlePropertyPattern.Matches(page))
+        {
+            if (!IsTrackTitleKey(match.Groups["key"].Value)) continue;
+            var value = NormalizeTrackTitle(WebUtility.HtmlDecode(match.Groups["value"].Value));
+            if (!string.IsNullOrWhiteSpace(value)) return value;
+        }
+
+        var visibleTrack = VisibleTrackPattern.Match(WebUtility.HtmlDecode(page));
+        return visibleTrack.Success ? NormalizeTrackTitle(visibleTrack.Groups["title"].Value) : null;
+    }
+
+    private static string? ReadHtmlAttribute(string tag, string name)
+    {
+        var pattern = name switch
+        {
+            "name" => HtmlNameAttributePattern,
+            "property" => HtmlPropertyAttributePattern,
+            "itemprop" => HtmlItempropAttributePattern,
+            "content" => HtmlContentAttributePattern,
+            _ => null
+        };
+        if (pattern == null) return null;
+        var match = pattern.Match(tag);
+        return match.Groups["double"].Success ? match.Groups["double"].Value : match.Groups["single"].Success ? match.Groups["single"].Value : null;
+    }
+
+    private static bool IsTrackTitleKey(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        return NormalizedTrackTitleKeys.Contains(NormalizeTrackTitleKey(key));
+    }
+
+    private static string BuildTrackTitlePropertyPattern()
+    {
+        var keyPattern = string.Join("|", SpecificTrackTitleKeys.Select(Regex.Escape));
+        return $"(?<![\\w])(?<key>(?:data[-_])?(?:{keyPattern}))(?![\\w])\\s*[:=]\\s*['\"](?<value>[^'\"]{{2,200}})['\"]";
+    }
+
+    private static string NormalizeTrackTitleKey(string key) =>
+        string.Concat(key.Where(character => character is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9'));
+
+    private async Task MonitorIcyMetadataAsync(Station station, CancellationToken token)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, station.Url);
+            request.Headers.TryAddWithoutValidation("Icy-MetaData", "1");
+            request.Headers.TryAddWithoutValidation("User-Agent", "RadioTray/1.0");
+            using var response = await MetadataHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            response.EnsureSuccessStatusCode();
+            if (string.IsNullOrWhiteSpace(station.Homepage) && response.Headers.TryGetValues("icy-url", out var homepageValues) &&
+                TryGetMetadataPageUri(homepageValues.FirstOrDefault(), out var streamHomepage))
+                _ = MonitorWebsiteMetadataAsync(station, streamHomepage, token);
+            var rawInterval = response.Headers.TryGetValues("icy-metaint", out var headerValues)
+                ? headerValues.FirstOrDefault()
+                : response.Content.Headers.TryGetValues("icy-metaint", out var contentValues) ? contentValues.FirstOrDefault() : null;
+            if (!int.TryParse(rawInterval, out var interval) || interval <= 0 || interval > 1_048_576)
+            {
+                return;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(token);
+            var audioBuffer = new byte[Math.Min(interval, 8192)];
+            while (!token.IsCancellationRequested)
+            {
+                if (!await SkipBytesAsync(stream, interval, audioBuffer, token)) return;
+                var lengthByte = new byte[1];
+                if (!await ReadFullyAsync(stream, lengthByte, token)) return;
+                var metadataLength = lengthByte[0] * 16;
+                if (metadataLength == 0) continue;
+                var metadata = new byte[metadataLength];
+                if (!await ReadFullyAsync(stream, metadata, token)) return;
+                var track = ParseIcyStreamTitle(metadata, station);
+                if (track != null)
+                {
+                    PublishTrack(station.Name, track, streamUpdate: true, icyUpdate: !IsUnusableTrackTitle(track, station.Name));
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"ICY metadata unavailable for {station.Name}: {ex.Message}"); }
+    }
+
+    private static async Task<bool> SkipBytesAsync(Stream stream, int count, byte[] buffer, CancellationToken token)
+    {
+        var remaining = count;
+        while (remaining > 0)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, remaining)), token);
+            if (read == 0) return false;
+            remaining -= read;
+        }
+        return true;
+    }
+
+    private static async Task<bool> ReadFullyAsync(Stream stream, byte[] buffer, CancellationToken token)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(offset), token);
+            if (read == 0) return false;
+            offset += read;
+        }
+        return true;
+    }
+
+    private static string? ParseIcyStreamTitle(byte[] bytes, Station station)
+    {
+        var text = Encoding.UTF8.GetString(bytes).TrimEnd('\0', ' ', '\t', '\r', '\n');
+        if (text.Contains('\uFFFD'))
+        {
+            try
+            {
+                Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+                var language = station.Language ?? "";
+                var cyrillic = string.Equals(station.CountryCode, "RU", StringComparison.OrdinalIgnoreCase) ||
+                    language.Contains("ru", StringComparison.OrdinalIgnoreCase) || language.Contains("russian", StringComparison.OrdinalIgnoreCase) || language.Contains("рус", StringComparison.OrdinalIgnoreCase);
+                text = Encoding.GetEncoding(cyrillic ? 1251 : 1252).GetString(bytes).TrimEnd('\0', ' ', '\t', '\r', '\n');
+            }
+            catch { }
+        }
+        var match = StreamTitlePattern.Match(text);
+        if (!match.Success) return null;
+        var rawTitle = match.Groups[1].Success ? match.Groups[2].Value : match.Groups[3].Value;
+        var title = NormalizeTrackTitle(rawTitle.Replace("\\'", "'", StringComparison.Ordinal).Replace("\\\"", "\"", StringComparison.Ordinal));
+        if (string.IsNullOrWhiteSpace(title)) return "";
+        return LooksLikeStreamFile(title) ? null : title;
+    }
+
+    private static bool LooksLikeStreamFile(string value)
+    {
+        var candidate = value.Trim().Trim('"', '\'');
+        if (candidate.Contains("://", StringComparison.Ordinal) || candidate.Contains('\\') || candidate.StartsWith("//", StringComparison.Ordinal)) return true;
+        if (StreamIdentifierPattern.IsMatch(candidate)) return true;
+        var path = candidate.Split('?', '#')[0];
+        var extension = Path.GetExtension(path);
+        return StreamFileExtensions.Contains(extension);
+    }
+
+    private static bool IsUnusableTrackTitle(string? track, string? stationName)
+    {
+        if (string.IsNullOrWhiteSpace(track) || LooksLikeStreamFile(track)) return true;
+        var normalizedStationName = string.IsNullOrWhiteSpace(stationName) ? "" : NormalizeStationIdentity(stationName);
+        var trimmedTrack = track.Trim();
+        return track.Equals(stationName, StringComparison.OrdinalIgnoreCase) ||
+            WebAddressPattern.IsMatch(trimmedTrack) ||
+            PlaceholderTrackPattern.IsMatch(trimmedTrack) ||
+            normalizedStationName.Length >= 3 && NormalizeStationIdentity(track).Equals(normalizedStationName, StringComparison.Ordinal);
+    }
+
+    private static string NormalizeStationIdentity(string value)
+    {
+        var normalized = NormalizeStationName(value);
+        return StationAudioFormatPattern.Replace(normalized, "");
+    }
+
+    private async Task MonitorIcecastStatusAsync(Station station, CancellationToken token)
+    {
+        if (!Uri.TryCreate(station.Url, UriKind.Absolute, out var streamUri)) return;
+        var root = new UriBuilder(streamUri.Scheme, streamUri.Host, streamUri.Port);
+        var endpointBases = new List<Uri> { root.Uri };
+        var lastSlash = streamUri.AbsolutePath.LastIndexOf('/');
+        if (lastSlash > 0)
+        {
+            var directory = streamUri.AbsolutePath[..(lastSlash + 1)];
+            endpointBases.Insert(0, new Uri(root.Uri, directory.TrimStart('/')));
+        }
+        var endpointPaths = new[] { "status-json.xsl", "status.xsl", "status2.xsl", "stats?sid=1&json=1", "currentsong?sid=1", "7.html" };
+        var endpoints = endpointBases.SelectMany(endpointBase => endpointPaths.Select(path => new Uri(endpointBase, path))).Distinct().ToArray();
+        var failures = 0;
+        while (!token.IsCancellationRequested)
+        {
+            if (HasRecentIcyMetadata())
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(15), token); }
+                catch (OperationCanceledException) { return; }
+                continue;
+            }
+
+            var anyEndpointResponded = false;
+            string? blankTrackUpdate = null;
+            try
+            {
+                foreach (var endpoint in endpoints)
+                {
+                    try
+                    {
+                        using var endpointTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        endpointTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                        using var response = await MetadataHttp.GetAsync(endpoint, endpointTimeout.Token);
+                        if (!response.IsSuccessStatusCode) continue;
+                        anyEndpointResponded = true;
+                        string? track = null;
+                        if (endpoint.AbsolutePath.EndsWith("status-json.xsl", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await using var stream = await response.Content.ReadAsStreamAsync(endpointTimeout.Token);
+                            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: endpointTimeout.Token);
+                            track = ExtractIcecastTitle(document.RootElement, streamUri, station);
+                        }
+                        else
+                        {
+                            var body = await response.Content.ReadAsStringAsync(endpointTimeout.Token);
+                            track = endpoint.AbsolutePath.EndsWith("7.html", StringComparison.OrdinalIgnoreCase)
+                                ? ExtractShoutcast7HtmlTitle(body)
+                                : endpoint.AbsolutePath.EndsWith("status.xsl", StringComparison.OrdinalIgnoreCase) || endpoint.AbsolutePath.EndsWith("status2.xsl", StringComparison.OrdinalIgnoreCase)
+                                    ? ExtractStatusXslTitle(body, streamUri, station)
+                                    : ExtractCurrentSongTitle(body);
+                        }
+                        if (track != null)
+                        {
+                            if (string.IsNullOrWhiteSpace(track))
+                            {
+                                blankTrackUpdate = track;
+                                continue;
+                            }
+                            PublishTrack(station.Name, track, streamUpdate: true, fallbackUpdate: true);
+                            blankTrackUpdate = null;
+                            break;
+                        }
+                    }
+                    catch (OperationCanceledException) { if (token.IsCancellationRequested) return; }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Metadata endpoint {endpoint} failed: {ex.Message}"); }
+                }
+                if (blankTrackUpdate != null) PublishTrack(station.Name, blankTrackUpdate, streamUpdate: true, fallbackUpdate: true);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Station metadata unavailable for {station.Name}: {ex.Message}"); }
+            failures = anyEndpointResponded ? 0 : Math.Min(failures + 1, 5);
+            var delaySeconds = anyEndpointResponded ? 15 : 10 + failures * 10;
+            try { await Task.Delay(TimeSpan.FromSeconds(delaySeconds), token); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private static string? ExtractCurrentSongTitle(string body)
+    {
+        if (body.TrimStart().StartsWith('{') || body.TrimStart().StartsWith('['))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+                return NormalizeTrackTitle(FindTrackTitle(document.RootElement));
+            }
+            catch (JsonException) { }
+        }
+        return NormalizeTrackTitle(HtmlTagPattern.Replace(body, " "));
+    }
+
+    private static string? FindTrackTitle(JsonElement element)
+    {
+        foreach (var key in PreferredTrackTitleKeys)
+        {
+            var title = FindStringProperty(element, key);
+            if (!string.IsNullOrWhiteSpace(title)) return title;
+        }
+        var artistAndTitle = FindArtistAndTitle(element);
+        if (!string.IsNullOrWhiteSpace(artistAndTitle)) return artistAndTitle;
+        foreach (var key in FallbackTrackTitleKeys)
+        {
+            var title = FindStringProperty(element, key);
+            if (!string.IsNullOrWhiteSpace(title)) return title;
+        }
+        return null;
+    }
+
+    private static string? FindStringProperty(JsonElement element, string name)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var directValue = ReadStringProperty(element, name);
+            if (!string.IsNullOrWhiteSpace(directValue)) return directValue;
+            foreach (var property in element.EnumerateObject())
+            {
+                var nested = FindStringProperty(property.Value, name);
+                if (!string.IsNullOrWhiteSpace(nested)) return nested;
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                var nested = FindStringProperty(item, name);
+                if (!string.IsNullOrWhiteSpace(nested)) return nested;
+            }
+        }
+        return null;
+    }
+
+    private static string? FindArtistAndTitle(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var artist = ReadStringProperty(element, "artist") ?? ReadStringProperty(element, "artist_name");
+            var title = ReadStringProperty(element, "title") ?? ReadStringProperty(element, "track");
+            if (!string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(title)) return $"{artist.Trim()} — {title.Trim()}";
+            foreach (var property in element.EnumerateObject())
+            {
+                var nested = FindArtistAndTitle(property.Value);
+                if (!string.IsNullOrWhiteSpace(nested)) return nested;
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                var nested = FindArtistAndTitle(item);
+                if (!string.IsNullOrWhiteSpace(nested)) return nested;
+            }
+        }
+        return null;
+    }
+
+    private static string? NormalizeTrackTitle(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var title = WebUtility.HtmlDecode(HtmlTagPattern.Replace(value, " "));
+        title = WhitespacePattern.Replace(title, " ").Trim(' ', '\t', '\r', '\n', '\0', '"', '\'', '\u200B');
+        return string.IsNullOrWhiteSpace(title) || title.Equals("null", StringComparison.OrdinalIgnoreCase) ? null : title;
+    }
+
+    private static string? ExtractShoutcast7HtmlTitle(string body)
+    {
+        var text = HtmlTagPattern.Replace(body, "").Trim();
+        var fields = text.Split(',');
+        return fields.Length > 6 ? NormalizeTrackTitle(string.Join(',', fields.Skip(6))) : null;
+    }
+
+    private static string? ExtractStatusXslTitle(string body, Uri streamUri, Station station)
+    {
+        var plain = WebUtility.HtmlDecode(HtmlTagPattern.Replace(body, " "));
+        plain = WhitespacePattern.Replace(plain, " ").Trim();
+        var sections = IcecastMountSectionPattern.Matches(plain);
+        var targetMount = NormalizeMountPath(streamUri.AbsolutePath);
+        var targetName = NormalizeStationName(station.Name);
+        Match? best = null;
+        foreach (Match section in sections)
+        {
+            var mount = NormalizeMountPath(section.Groups["mount"].Value);
+            var searchable = NormalizeStationName(section.Groups["section"].Value);
+            if (mount == targetMount || (targetName.Length >= 5 && searchable.Contains(targetName, StringComparison.Ordinal)))
+            {
+                best = section;
+                if (mount == targetMount) break;
+            }
+        }
+        if (best == null) return null;
+        var song = IcecastCurrentSongPattern.Match(best.Groups["section"].Value);
+        var title = song.Success ? song.Groups["title"].Value.Trim(' ', '\t', '\r', '\n', '\0', '|') : "";
+        return NormalizeTrackTitle(title);
+    }
+
+    private static string? ExtractIcecastTitle(JsonElement root, Uri streamUri, Station station)
+    {
+        if (!TryGetPropertyIgnoreCase(root, "icestats", out var stats) || !TryGetPropertyIgnoreCase(stats, "source", out var sourceElement)) return null;
+        var sources = sourceElement.ValueKind == JsonValueKind.Array
+            ? sourceElement.EnumerateArray().ToArray()
+            : sourceElement.ValueKind == JsonValueKind.Object ? [sourceElement] : [];
+        var source = sources.FirstOrDefault(x => SourceMatchesStream(x, streamUri));
+        if (source.ValueKind == JsonValueKind.Undefined)
+            source = sources.FirstOrDefault(x => SourceMatchesStation(x, station));
+        if (source.ValueKind == JsonValueKind.Undefined && sources.Length == 1) source = sources[0];
+        if (source.ValueKind != JsonValueKind.Object) return null;
+        var title = ReadStringProperty(source, "title") ?? ReadStringProperty(source, "yp_currently_playing");
+        title = title?.Trim();
+        return string.IsNullOrWhiteSpace(title) ? "" : NormalizeTrackTitle(title);
+    }
+
+    private static bool SourceMatchesStation(JsonElement source, Station station)
+    {
+        var serverName = ReadStringProperty(source, "server_name") ?? ReadStringProperty(source, "name") ?? ReadStringProperty(source, "server_description");
+        if (string.IsNullOrWhiteSpace(serverName)) return false;
+        var stationKey = NormalizeStationName(station.Name);
+        var serverKey = NormalizeStationName(serverName);
+        return stationKey.Length >= 5 && serverKey.Length >= 5 &&
+            (stationKey.Equals(serverKey, StringComparison.Ordinal) || stationKey.Contains(serverKey, StringComparison.Ordinal) || serverKey.Contains(stationKey, StringComparison.Ordinal));
+    }
+
+    private static string? ReadStringProperty(JsonElement element, string name) =>
+        TryGetPropertyIgnoreCase(element, name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string NormalizeStationName(string value)
+    {
+        var normalized = value.ToLowerInvariant()
+            .Replace("radiorecord", "record", StringComparison.Ordinal)
+            .Replace("радиорекорд", "record", StringComparison.Ordinal)
+            .Replace("радио", " ", StringComparison.Ordinal)
+            .Replace("radio", " ", StringComparison.Ordinal);
+        normalized = StationBitratePattern.Replace(normalized, "");
+        return new string(normalized.Where(char.IsLetterOrDigit).ToArray());
+    }
+
+    private static string NormalizeMountPath(string path)
+    {
+        var mount = Path.GetFileName(path.TrimEnd('/')).ToLowerInvariant();
+        mount = MountAudioFormatPattern.Replace(mount, "");
+        mount = MountBitratePattern.Replace(mount, "");
+        return new string(mount.Where(char.IsLetterOrDigit).ToArray());
+    }
+
+    private static bool SourceMatchesStream(JsonElement source, Uri streamUri)
+    {
+        if (!TryGetPropertyIgnoreCase(source, "listenurl", out var listenUrlElement)) return false;
+        var listenUrl = listenUrlElement.GetString();
+        if (!Uri.TryCreate(listenUrl, UriKind.Absolute, out var listenUri)) return false;
+        var listenMount = NormalizeMountPath(listenUri.AbsolutePath);
+        var requestedMount = NormalizeMountPath(streamUri.AbsolutePath);
+        return listenMount.Length > 0 && listenMount.Equals(requestedMount, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string name, out JsonElement value)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in element.EnumerateObject())
+            {
+                if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) { value = property.Value; return true; }
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private bool HasRecentIcyMetadata()
+    {
+        var lastUpdate = Interlocked.Read(ref lastIcyMetadataTicks);
+        return lastUpdate > 0 && DateTime.UtcNow.Ticks - lastUpdate < TimeSpan.FromSeconds(45).Ticks;
+    }
+
+    private void PublishTrack(string? stationName, string? track, bool streamUpdate = false, bool icyUpdate = false, bool fallbackUpdate = false, bool playerUpdate = false)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!string.Equals(currentStationName, stationName, StringComparison.OrdinalIgnoreCase)) return;
+            if (icyUpdate) Interlocked.Exchange(ref lastIcyMetadataTicks, DateTime.UtcNow.Ticks);
+            var isAd = !string.IsNullOrWhiteSpace(track) && AdvertisementPattern.IsMatch(track);
+            if (fallbackUpdate && !isAd && HasRecentIcyMetadata()) return;
+            if (fallbackUpdate && !isAd && lastTrackMetadataFromPrimarySource) return;
+            if (string.IsNullOrWhiteSpace(track) && advertisementBreak && !string.IsNullOrWhiteSpace(lastAdMetadata)) return;
+            if (string.IsNullOrWhiteSpace(track) || isAd)
+            {
+                if (streamUpdate || isAd)
+                {
+                    lastTrackMetadata = null;
+                    lastTrackMetadataFromPrimarySource = false;
+                    advertisementBreak = true;
+                    advertisementBreakFromStream = streamUpdate && isAd;
+                    lastAdMetadata = track;
+                    if (streamUpdate && string.IsNullOrWhiteSpace(track)) mediaMetadataHoldUntilUtc = DateTime.UtcNow.AddSeconds(5);
+                    CurrentTrackText.Text = isAd ? "Реклама" : "Ожидание названия песни…";
+                }
+                return;
+            }
+            if (!streamUpdate && DateTime.UtcNow < mediaMetadataHoldUntilUtc) return;
+            if (IsUnusableTrackTitle(track, stationName)) return;
+            if (advertisementBreak && advertisementBreakFromStream && !streamUpdate) return;
+            if (advertisementBreak && !advertisementBreakFromStream && track.Equals(lastAdMetadata, StringComparison.OrdinalIgnoreCase)) return;
+            advertisementBreak = false;
+            advertisementBreakFromStream = false;
+            lastAdMetadata = null;
+            if (track.Equals(lastTrackMetadata, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!fallbackUpdate && (playerUpdate || icyUpdate)) lastTrackMetadataFromPrimarySource = true;
+                return;
+            }
+            lastTrackMetadata = track;
+            lastTrackMetadataFromPrimarySource = !fallbackUpdate && (playerUpdate || icyUpdate);
+            CurrentTrackText.Text = track;
+        });
+    }
+    private void SearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        if (!isOnlineSearch) { BuildStationList(); return; }
+        ScheduleOnlineSearch();
+    }
+
+    private void SearchBoxKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || !isOnlineSearch) return;
+        e.Handled = true;
+        ScheduleOnlineSearch();
+        searchTimer.Stop();
+        _ = SearchOnlineAsync();
+    }
+
+    private void ModeToggleClick(object sender, RoutedEventArgs e)
+    {
+        isOnlineSearch = !isOnlineSearch;
+        favoritesOnly = false;
+        UpdateCatalogControls();
+        if (isOnlineSearch)
+        {
+            selectedStation = null;
+            StationList.SelectedItem = null;
+            CatalogStatus.Text = "Ищу популярные станции…";
+            ScheduleOnlineSearch();
+        }
+        else
+        {
+            searchTimer.Stop(); searchCancellation?.Cancel(); catalogRequestVersion++; isLoadingCatalogPage = false;
+            hasNextCatalogPage = false; onlineStations.Clear(); CatalogStatus.Text = ""; BuildStationList();
+        }
+    }
+
+    private void AddStationToLibraryClick(object sender, RoutedEventArgs e)
+    {
+        var dialog = new AddStationWindow { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        var existingStation = stations.FirstOrDefault(x => x.Url.Equals(dialog.StationUrl, StringComparison.OrdinalIgnoreCase));
+        if (existingStation != null)
+        {
+            MessageBox.Show("Станция с таким адресом уже есть в библиотеке.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var station = new Station { Name = dialog.StationName, Url = dialog.StationUrl };
+        stations.Add(station);
+        SaveState();
+
+        searchTimer.Stop();
+        searchCancellation?.Cancel();
+        catalogRequestVersion++;
+        isLoadingCatalogPage = false;
+        hasNextCatalogPage = false;
+        onlineStations.Clear();
+        isOnlineSearch = false;
+        favoritesOnly = false;
+        GenreBox.SelectedIndex = 0;
+        CountryBox.SelectedIndex = 0;
+        SearchBox.Clear();
+        UpdateCatalogControls();
+        BuildStationList();
+        StationList.SelectedItem = station;
+        selectedStation = station;
+    }
+
+    private void WindowDrag(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left || e.ButtonState != MouseButtonState.Pressed ||
+            FindVisualParent<Button>(e.OriginalSource as DependencyObject) != null ||
+            FindVisualParent<System.Windows.Controls.TextBox>(e.OriginalSource as DependencyObject) != null ||
+            FindVisualParent<ComboBox>(e.OriginalSource as DependencyObject) != null ||
+            FindVisualParent<Slider>(e.OriginalSource as DependencyObject) != null ||
+            FindVisualParent<ListBoxItem>(e.OriginalSource as DependencyObject) != null ||
+            FindVisualParent<System.Windows.Controls.Primitives.ScrollBar>(e.OriginalSource as DependencyObject) != null) return;
+        try { DragMove(); }
+        catch (InvalidOperationException) { }
+    }
+
+    private async void PreviousStationClick(object sender, RoutedEventArgs e) => await SkipStationAsync(-1);
+
+    private async void NextStationClick(object sender, RoutedEventArgs e) => await SkipStationAsync(1);
+
+    public void SkipStationFromTray(int direction) => _ = SkipStationAsync(direction);
+
+    private async Task SkipStationAsync(int direction)
+    {
+        var choices = StationList.Items.OfType<Station>().ToList();
+        if (choices.Count == 0) choices = stations.ToList();
+        if (choices.Count == 0) return;
+
+        var index = choices.FindIndex(x => string.Equals(x.Url, currentUrl, StringComparison.OrdinalIgnoreCase));
+        if (index < 0) index = direction > 0 ? -1 : 0;
+        var target = choices[(index + direction + choices.Count) % choices.Count];
+        StationList.SelectedItem = target;
+        await PlayStationAsync(target);
+    }
+
+    private IntPtr GlobalHotkeyHook(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message != WmHotkey) return IntPtr.Zero;
+        switch (unchecked((int)wParam.ToInt64()))
+        {
+            case PlayPauseHotkeyId:
+                TogglePlayback();
+                break;
+            case PreviousStationHotkeyId:
+                _ = SkipStationAsync(-1);
+                break;
+            case NextStationHotkeyId:
+                _ = SkipStationAsync(1);
+                break;
+            case VolumeUpHotkeyId:
+                AdjustVolume(Math.Clamp(preferences.VolumeStepPercent, 1, 25));
+                break;
+            case VolumeDownHotkeyId:
+                AdjustVolume(-Math.Clamp(preferences.VolumeStepPercent, 1, 25));
+                break;
+            default:
+                return IntPtr.Zero;
+        }
+        handled = true;
+        return IntPtr.Zero;
+    }
+
+    private void AdjustVolume(int amount)
+    {
+        VolumeSlider.Value = Math.Clamp(VolumeSlider.Value + amount, VolumeSlider.Minimum, VolumeSlider.Maximum);
+    }
+
+    private bool RegisterGlobalHotkeys()
+    {
+        UnregisterGlobalHotkeys();
+        if (!preferences.GlobalHotkeysEnabled || hotkeyHandle == IntPtr.Zero) return true;
+
+        var allRegistered = true;
+        var hotkeys = new (int Id, string Shortcut)[]
+        {
+            (PlayPauseHotkeyId, preferences.PlayPauseHotkey),
+            (PreviousStationHotkeyId, preferences.PreviousStationHotkey),
+            (NextStationHotkeyId, preferences.NextStationHotkey),
+            (VolumeUpHotkeyId, preferences.VolumeUpHotkey),
+            (VolumeDownHotkeyId, preferences.VolumeDownHotkey)
+        };
+        foreach (var (id, shortcut) in hotkeys)
+        {
+            if (!TryParseHotkey(shortcut, out var modifiers, out var key))
+            {
+                allRegistered = false;
+                System.Diagnostics.Debug.WriteLine($"Некорректное сочетание клавиш: {shortcut}");
+                continue;
+            }
+
+            if (RegisterHotKey(hotkeyHandle, id, modifiers | NoRepeatHotkeyModifier, key))
+                registeredHotkeyIds.Add(id);
+            else
+            {
+                allRegistered = false;
+                System.Diagnostics.Debug.WriteLine($"Не удалось зарегистрировать горячую клавишу {shortcut}: {Marshal.GetLastWin32Error()}");
+            }
+        }
+        return allRegistered;
+    }
+
+    private static bool TryParseHotkey(string? shortcut, out uint modifiers, out uint virtualKey)
+    {
+        modifiers = 0;
+        virtualKey = 0;
+        if (string.IsNullOrWhiteSpace(shortcut)) return false;
+
+        var parts = shortcut.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2) return false;
+        var keyName = parts[^1];
+        foreach (var modifier in parts[..^1])
+        {
+            var modifierMask = modifier.ToUpperInvariant() switch
+            {
+                "CTRL" or "CONTROL" => 0x0002,
+                "ALT" => 0x0001,
+                "SHIFT" => 0x0004,
+                "WIN" or "WINDOWS" => 0x0008,
+                _ => 0
+            };
+            if (modifierMask == 0) return false;
+            modifiers |= (uint)modifierMask;
+        }
+
+        if (modifiers == 0 || !Enum.TryParse<Key>(keyName, true, out var key) || key is Key.None or Key.System)
+            return false;
+        virtualKey = (uint)KeyInterop.VirtualKeyFromKey(key);
+        return virtualKey != 0;
+    }
+
+    private void UnregisterGlobalHotkeys()
+    {
+        foreach (var id in registeredHotkeyIds)
+            UnregisterHotKey(hotkeyHandle, id);
+        registeredHotkeyIds.Clear();
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint virtualKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    private void WindowMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void CompactModeClick(object sender, RoutedEventArgs e)
+    {
+        isCompactMode = !isCompactMode;
+        MainContentGrid.Margin = new Thickness(12);
+        SearchPanel.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
+        ModeFiltersRow.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
+        StationArea.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
+        VolumePanel.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
+        CompactVolumePanel.Visibility = isCompactMode ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetColumnSpan(PlayerInfoPanel, isCompactMode ? 1 : 2);
+        Grid.SetColumnSpan(CurrentTrackText, isCompactMode ? 2 : 3);
+
+        SearchRowDefinition.Height = isCompactMode ? new GridLength(0) : new GridLength(38);
+        HeaderRowDefinition.Height = new GridLength(48);
+        ModeFiltersDefinition.Height = !isCompactMode && isOnlineSearch ? new GridLength(38) : new GridLength(0);
+        StationsRowDefinition.Height = isCompactMode ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+        VolumeRowDefinition.Height = isCompactMode ? new GridLength(0) : new GridLength(34);
+        PlayerPanelRowDefinition.Height = new GridLength(116);
+        Height = isCompactMode ? 188d : 500d;
+        CompactButtonGlyph.Data = System.Windows.Media.Geometry.Parse(isCompactMode
+            ? "M 15,2 H 22 V 9 M 2,15 V 22 H 9"
+            : "M 15,2 V 9 H 22 M 2,15 H 9 V 22");
+    }
+
+    private void WindowCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    private void UpdateCatalogControls()
+    {
+        GenreBox.IsEnabled = isOnlineSearch;
+        CountryBox.IsEnabled = isOnlineSearch;
+        if (!isCompactMode) ModeFiltersDefinition.Height = isOnlineSearch ? new GridLength(38) : new GridLength(0);
+        ModeFiltersRow.Height = isOnlineSearch ? 34 : 0;
+        CatalogActions.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        ActionsRow.Height = isOnlineSearch ? new GridLength(26) : new GridLength(0);
+        AddStationButton.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        ModeToggleButton.Content = isOnlineSearch ? "Каталог" : "Библиотека";
+        GenreBox.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        CountryBox.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void CatalogFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded && isOnlineSearch) ScheduleOnlineSearch();
+    }
+
+    private void ScheduleOnlineSearch()
+    {
+        searchTimer.Stop();
+        searchCancellation?.Cancel();
+        catalogRequestVersion++;
+        isLoadingCatalogPage = false;
+        catalogOffset = 0;
+        hasNextCatalogPage = false;
+        onlineStations.Clear();
+        var query = SearchBox.Text.Trim();
+        var hasFilter = SelectedTag(GenreBox).Length > 0 || SelectedTag(CountryBox).Length > 0;
+        if (query.Length == 1 && !hasFilter)
+        {
+            CatalogStatus.Text = "Введите ещё символ или выберите фильтр";
+            BuildStationList();
+            return;
+        }
+        CatalogStatus.Text = query.Length == 0 && !hasFilter ? "Ищу популярные станции…" : "Ищу станции в интернете…";
+        BuildStationList();
+        searchTimer.Start();
+    }
+
+    private async Task SearchOnlineAsync(bool append = false)
+    {
+        if (!isOnlineSearch || isLoadingCatalogPage || (append && !hasNextCatalogPage)) return;
+        isLoadingCatalogPage = true;
+        var requestVersion = ++catalogRequestVersion;
+        var requestFailed = false;
+        CatalogFooterText.Text = "Загружаю станции…";
+        searchCancellation?.Cancel();
+        searchCancellation?.Dispose();
+        searchCancellation = new CancellationTokenSource();
+        var token = searchCancellation.Token;
+        var queryText = SearchBox.Text.Trim();
+        var tag = SelectedTag(GenreBox);
+        var country = SelectedTag(CountryBox);
+        var normalizedQuery = NormalizeSearchText(queryText);
+        var searchTerms = normalizedQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var parameters = new List<KeyValuePair<string, string>>
+        {
+            new("limit", CatalogPageSize.ToString()), new("offset", catalogOffset.ToString()), new("order", "clickcount"), new("reverse", "true"), new("hidebroken", "true")
+        };
+        if (queryText.Length > 0) parameters.Add(new("name", queryText));
+        if (tag.Length > 0) parameters.Add(new("tag", tag));
+        if (country.Length > 0) parameters.Add(new("countrycode", country));
+        var query = string.Join("&", parameters.Select(x => $"{Uri.EscapeDataString(x.Key)}={Uri.EscapeDataString(x.Value)}"));
+
+        try
+        {
+            var servers = await GetApiServersAsync(token);
+            Exception? lastError = null;
+            foreach (var host in servers)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var url = $"https://{host}/json/stations/search?{query}";
+                    using var response = await DirectoryHttp.GetAsync(url, token);
+                    response.EnsureSuccessStatusCode();
+                    await using var stream = await response.Content.ReadAsStreamAsync(token);
+                    var found = await JsonSerializer.DeserializeAsync<List<RadioBrowserStation>>(stream, cancellationToken: token) ?? [];
+                    if (!append) onlineStations.Clear();
+                    var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var knownStationIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var existing in onlineStations)
+                    {
+                        knownUrls.Add(existing.Url);
+                        if (!string.IsNullOrWhiteSpace(existing.StationUuid)) knownStationIds.Add(existing.StationUuid);
+                    }
+                    var candidates = found.Select(x => x.ToStation())
+                        .Where(x => !string.IsNullOrWhiteSpace(x.Name) &&
+                            Uri.TryCreate(x.Url, UriKind.Absolute, out var uri) &&
+                            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                        .ToList();
+                    if (queryText.Length > 0)
+                        candidates = candidates.OrderBy(x => GetStationSearchScore(x, normalizedQuery, searchTerms)).ToList();
+                    foreach (var station in candidates)
+                    {
+                        if (knownUrls.Contains(station.Url) ||
+                            (!string.IsNullOrWhiteSpace(station.StationUuid) && knownStationIds.Contains(station.StationUuid))) continue;
+                        knownUrls.Add(station.Url);
+                        if (!string.IsNullOrWhiteSpace(station.StationUuid)) knownStationIds.Add(station.StationUuid);
+                        onlineStations.Add(station);
+                    }
+                    catalogOffset += found.Count;
+                    hasNextCatalogPage = found.Count >= CatalogPageSize;
+                    CatalogStatus.Text = onlineStations.Count == 0 ? "Ничего не найдено. Измените запрос или фильтр." : "";
+                    BuildStationList(preserveScroll: append);
+                    return;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { lastError = ex; }
+            }
+            throw lastError ?? new HttpRequestException("Радиокаталог недоступен.");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            requestFailed = true;
+            hasNextCatalogPage = false;
+            CatalogStatus.Text = "Не удалось связаться с каталогом. Проверьте интернет и повторите поиск.";
+            BuildStationList(preserveScroll: append);
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+        finally
+        {
+            if (requestVersion == catalogRequestVersion)
+            {
+                isLoadingCatalogPage = false;
+                CatalogFooterText.Text = requestFailed ? "Не удалось загрузить ещё станции" : hasNextCatalogPage ? "Прокрутите вниз, чтобы загрузить ещё" : "Все найденные станции загружены";
+                await Dispatcher.InvokeAsync(TryLoadMoreIfNeeded, DispatcherPriority.Background);
+            }
+        }
+    }
+
+    private void TryLoadMoreIfNeeded()
+    {
+        if (!isOnlineSearch || isLoadingCatalogPage || !hasNextCatalogPage) return;
+        var viewer = FindVisualChild<ScrollViewer>(StationList);
+        if (viewer == null || viewer.VerticalOffset + viewer.ViewportHeight >= viewer.ExtentHeight - 80 || viewer.ExtentHeight <= viewer.ViewportHeight)
+            _ = LoadMoreCatalogAsync();
+    }
+
+    private async Task<IReadOnlyList<string>> GetApiServersAsync(CancellationToken token)
+    {
+        if (apiServersTask == null) apiServersTask = DiscoverApiServersAsync(token);
+        try { return await apiServersTask; }
+        catch { apiServersTask = null; return ApiFallbacks.OrderBy(_ => Random.Shared.Next()).ToArray(); }
+    }
+
+    private static async Task<IReadOnlyList<string>> DiscoverApiServersAsync(CancellationToken token)
+    {
+        try
+        {
+            var addresses = await Dns.GetHostAddressesAsync("all.api.radio-browser.info", token);
+            var lookups = addresses.Take(12).Select(async address =>
+            {
+                try { return (await Dns.GetHostEntryAsync(address)).HostName.TrimEnd('.'); }
+                catch { return ""; }
+            });
+            var names = await Task.WhenAll(lookups).WaitAsync(TimeSpan.FromSeconds(5), token);
+            var servers = names.Where(x => x.EndsWith(".api.radio-browser.info", StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (servers.Length > 0) return servers.OrderBy(_ => Random.Shared.Next()).ToArray();
+        }
+        catch { }
+        return ApiFallbacks.OrderBy(_ => Random.Shared.Next()).ToArray();
+    }
+
+    private static string SelectedTag(ComboBox combo) => (combo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "";
+    private void SettingsClick(object sender, RoutedEventArgs e)
+    {
+        UnregisterGlobalHotkeys();
+        var dialog = new SettingsWindow(new RadioPreferences
+        {
+            StartWithWindows = preferences.StartWithWindows, StartMinimized = preferences.StartMinimized,
+            ResumeLastStation = preferences.ResumeLastStation, HideOnClose = preferences.HideOnClose,
+            NetworkBufferMs = preferences.NetworkBufferMs, TrayLeftClickAction = preferences.TrayLeftClickAction,
+            TrayRightClickAction = preferences.TrayRightClickAction, TrayMiddleClickAction = preferences.TrayMiddleClickAction,
+            TrayClickSettingsVersion = preferences.TrayClickSettingsVersion, GlobalHotkeysEnabled = preferences.GlobalHotkeysEnabled,
+            PlayPauseHotkey = preferences.PlayPauseHotkey, PreviousStationHotkey = preferences.PreviousStationHotkey,
+            NextStationHotkey = preferences.NextStationHotkey, VolumeUpHotkey = preferences.VolumeUpHotkey,
+            VolumeDownHotkey = preferences.VolumeDownHotkey, VolumeStepPercent = preferences.VolumeStepPercent,
+            SleepFadeOutSeconds = preferences.SleepFadeOutSeconds
+        }) { Owner = this };
+        if (dialog.ShowDialog() != true)
+        {
+            RegisterGlobalHotkeys();
+            return;
+        }
+        preferences = dialog.Preferences;
+        tray?.RefreshClickActions();
+        if (!RegisterGlobalHotkeys() && preferences.GlobalHotkeysEnabled)
+            MessageBox.Show("Некоторые горячие клавиши не удалось включить: эти сочетания уже используются другой программой.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
+        UpdateStartupRegistration();
+        SaveState();
+    }
+
+    private void UpdateStartupRegistration()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+            if (key == null) return;
+            const string name = "RadioTray";
+            if (!preferences.StartWithWindows) { key.DeleteValue(name, false); return; }
+            var path = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "RadioTray.exe");
+            var args = (preferences.StartMinimized ? " --minimized" : "") + (preferences.ResumeLastStation ? " --autoplay" : "");
+            key.SetValue(name, $"\"{path}\"{args}");
+        }
+        catch (Exception ex) { MessageBox.Show("Не удалось обновить автозапуск: " + ex.Message, "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    }
+
+    private static bool IsStartupEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+            return key?.GetValue("RadioTray") != null;
+        }
+        catch { return false; }
+    }
+
+    private void VolumeChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (CompactVolumeSlider != null && CompactVolumeSlider.Value != VolumeSlider.Value)
+            CompactVolumeSlider.Value = VolumeSlider.Value;
+        UpdateVolumeIcon(VolumeSlider.Value);
+        if (CompactVolumeLabel != null) CompactVolumeLabel.Text = $"{(int)VolumeSlider.Value}%";
+        if (VolumeLabel != null) VolumeLabel.Text = $"{(int)VolumeSlider.Value}%";
+        ApplyPlayerVolume();
+        if (IsLoaded)
+        {
+            stateSaveTimer.Stop();
+            stateSaveTimer.Start();
+        }
+    }
+
+    private void UpdateVolumeIcon(double volume)
+    {
+        var isMuted = volume <= 0;
+        var isLoud = volume > 50;
+        var waveVisibility = isMuted ? Visibility.Collapsed : Visibility.Visible;
+
+        if (VolumeSoundWave != null) VolumeSoundWave.Visibility = waveVisibility;
+        if (VolumeSoundWaveHigh != null) VolumeSoundWaveHigh.Visibility = isLoud ? Visibility.Visible : Visibility.Collapsed;
+        if (VolumeMuteGlyph != null) VolumeMuteGlyph.Visibility = isMuted ? Visibility.Visible : Visibility.Collapsed;
+        if (CompactVolumeSoundWave != null) CompactVolumeSoundWave.Visibility = waveVisibility;
+        if (CompactVolumeSoundWaveHigh != null) CompactVolumeSoundWaveHigh.Visibility = isLoud ? Visibility.Visible : Visibility.Collapsed;
+        if (CompactVolumeMuteGlyph != null) CompactVolumeMuteGlyph.Visibility = isMuted ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void CompactVolumeChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (VolumeSlider != null && VolumeSlider.Value != CompactVolumeSlider.Value)
+            VolumeSlider.Value = CompactVolumeSlider.Value;
+    }
+
+    private void HideToTray() { Hide(); ShowInTaskbar = false; }
+
+    public void ShowFromTray()
+    {
+        if (!IsVisible) Show();
+        ShowInTaskbar = true;
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        stateSaveTimer.Stop();
+        SaveState();
+        if (!exiting && preferences.HideOnClose)
+        {
+            e.Cancel = true; HideToTray(); return;
+        }
+        tray?.Dispose(); metadataTimer.Stop(); sleepTimer.Stop(); sleepFadeTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
+        hotkeySource?.RemoveHook(GlobalHotkeyHook);
+        UnregisterGlobalHotkeys();
+        if (currentMedia != null) { currentMedia.MetaChanged -= MediaMetaChanged; currentMedia.Dispose(); currentMedia = null; }
+        player?.Dispose(); vlc?.Dispose();
+        base.OnClosing(e);
+    }
+
+    public void ExitApplication() { exiting = true; Close(); Application.Current.Shutdown(); }
+    private sealed class SavedState
+    {
+        public List<Station>? Stations { get; set; }
+        public Station? LastStation { get; set; }
+        public string? CurrentUrl { get; set; }
+        public int Volume { get; set; } = 65;
+        public RadioPreferences? Preferences { get; set; }
+        public int StationCatalogVersion { get; set; }
+    }
+}
