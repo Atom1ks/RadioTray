@@ -9,6 +9,7 @@ using System.Text.Json;
 namespace RadioTray;
 
 internal sealed record AppRelease(Version Version, Uri InstallerUrl, string? Sha256);
+internal sealed record InstallerDownloadProgress(long BytesReceived, long? TotalBytes);
 
 internal static class AppUpdater
 {
@@ -63,14 +64,19 @@ internal static class AppUpdater
 
     internal static bool IsNewer(AppRelease release) => release.Version > CurrentVersion;
 
-    internal static async Task<string> DownloadInstallerAsync(AppRelease release, CancellationToken cancellationToken = default)
+    internal static async Task<string> DownloadInstallerAsync(
+        AppRelease release,
+        IProgress<InstallerDownloadProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromMinutes(10));
         using var response = await Http.GetAsync(release.InstallerUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         response.EnsureSuccessStatusCode();
-        if (response.Content.Headers.ContentLength > MaximumInstallerSize)
+        var contentLength = response.Content.Headers.ContentLength;
+        if (contentLength > MaximumInstallerSize)
             throw new InvalidDataException("Размер установщика превышает допустимый предел.");
+        if (contentLength <= 0) contentLength = null;
 
         var destination = Path.Combine(Path.GetTempPath(), $"RadioTray-Setup-{release.Version}.exe");
         try
@@ -88,6 +94,7 @@ internal static class AppUpdater
                     throw new InvalidDataException("Размер установщика превышает допустимый предел.");
                 hash?.AppendData(buffer, 0, bytesRead);
                 await output.WriteAsync(buffer.AsMemory(0, bytesRead), timeout.Token);
+                progress?.Report(new InstallerDownloadProgress(totalBytes, contentLength));
             }
 
             await output.FlushAsync(timeout.Token);

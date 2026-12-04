@@ -203,7 +203,6 @@ public partial class MainWindow : Window
         Loaded += async (_, _) =>
         {
             _ = WarmPlayerAsync();
-            _ = CheckForUpdatesOnStartupAsync();
             var args = Environment.GetCommandLineArgs().Skip(1).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (args.Contains("--minimized")) HideToTray();
             if (args.Contains("--autoplay"))
@@ -212,31 +211,6 @@ public partial class MainWindow : Window
                 if (last != null) await PlayStationAsync(last);
             }
         };
-    }
-
-    private async Task CheckForUpdatesOnStartupAsync()
-    {
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(2));
-            var release = await AppUpdater.GetLatestReleaseAsync();
-            if (!AppUpdater.IsNewer(release)) return;
-
-            if (MessageBox.Show(
-                    $"Доступна новая версия RadioTray {release.Version}. Скачать и установить её сейчас?",
-                    "Обновление RadioTray",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Information) != MessageBoxResult.Yes)
-                return;
-
-            var installerPath = await AppUpdater.DownloadInstallerAsync(release);
-            AppUpdater.StartInstaller(installerPath);
-            ExitApplication();
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"Не удалось проверить обновления RadioTray: {ex}");
-        }
     }
 
     private async Task WarmPlayerAsync()

@@ -11,10 +11,12 @@ public partial class SettingsWindow : Window
     public RadioPreferences Preferences { get; private set; } = new();
     private System.Windows.Controls.Button? capturingHotkeyButton;
     private string? previousHotkeyText;
+    private CancellationTokenSource? updateCancellation;
 
     public SettingsWindow(RadioPreferences current)
     {
         InitializeComponent();
+        Closed += (_, _) => updateCancellation?.Cancel();
         InstalledVersionText.Text = $"Установленная версия: {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "неизвестно"}";
         StartupBox.IsChecked = current.StartWithWindows;
         MinimizedBox.IsChecked = current.StartMinimized;
@@ -118,11 +120,14 @@ public partial class SettingsWindow : Window
 
     private async void UpdateClick(object sender, RoutedEventArgs e)
     {
+        using var cancellation = new CancellationTokenSource();
+        updateCancellation = cancellation;
         UpdateButton.IsEnabled = false;
         try
         {
+            UpdateProgressBar.Visibility = Visibility.Collapsed;
             UpdateStatusText.Text = "Проверяем наличие новой версии…";
-            var release = await AppUpdater.GetLatestReleaseAsync();
+            var release = await AppUpdater.GetLatestReleaseAsync(cancellation.Token);
             if (!AppUpdater.IsNewer(release))
             {
                 UpdateStatusText.Text = $"Установлена последняя версия ({AppUpdater.CurrentVersion}).";
@@ -140,7 +145,29 @@ public partial class SettingsWindow : Window
             }
 
             UpdateStatusText.Text = "Скачиваем установщик…";
-            var installerPath = await AppUpdater.DownloadInstallerAsync(release);
+            UpdateProgressBar.Value = 0;
+            UpdateProgressBar.IsIndeterminate = true;
+            UpdateProgressBar.Visibility = Visibility.Visible;
+            var progress = new Progress<InstallerDownloadProgress>(download =>
+            {
+                if (!IsLoaded) return;
+                if (download.TotalBytes is > 0)
+                {
+                    var percentage = Math.Clamp(download.BytesReceived * 100d / download.TotalBytes.Value, 0, 100);
+                    UpdateProgressBar.IsIndeterminate = false;
+                    UpdateProgressBar.Value = percentage;
+                    UpdateStatusText.Text = $"Скачивание: {percentage:0}% ({FormatBytes(download.BytesReceived)} из {FormatBytes(download.TotalBytes.Value)})";
+                }
+                else
+                {
+                    UpdateProgressBar.IsIndeterminate = true;
+                    UpdateStatusText.Text = $"Скачивание: {FormatBytes(download.BytesReceived)}";
+                }
+            });
+            var installerPath = await AppUpdater.DownloadInstallerAsync(release, progress, cancellation.Token);
+            UpdateProgressBar.IsIndeterminate = false;
+            UpdateProgressBar.Value = 100;
+            UpdateStatusText.Text = "Загрузка завершена. Запускаем установщик…";
             AppUpdater.StartInstaller(installerPath);
             if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow)
                 mainWindow.ExitApplication();
@@ -149,13 +176,20 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            UpdateStatusText.Text = $"Не удалось обновить приложение: {ex.Message}";
+            if (IsLoaded)
+            {
+                UpdateProgressBar.Visibility = Visibility.Collapsed;
+                UpdateStatusText.Text = $"Не удалось обновить приложение: {ex.Message}";
+            }
         }
         finally
         {
+            if (ReferenceEquals(updateCancellation, cancellation)) updateCancellation = null;
             if (IsLoaded) UpdateButton.IsEnabled = true;
         }
     }
+
+    private static string FormatBytes(long bytes) => $"{bytes / (1024d * 1024):0.0} МБ";
 
 
     private void StartupToggled(object sender, RoutedEventArgs e) => UpdateOptionAvailability();
