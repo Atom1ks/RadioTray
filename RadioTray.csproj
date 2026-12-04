@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>radio.ico</ApplicationIcon>
     <AssemblyName>RadioTray</AssemblyName>
-    <Version>1.0.2</Version>
+    <Version>1.0.3</Version>
     <RootNamespace>RadioTray</RootNamespace>
   </PropertyGroup>
   <ItemGroup>

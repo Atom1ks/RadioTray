@@ -11,6 +11,7 @@ public partial class SettingsWindow : Window
     private System.Windows.Controls.Button? capturingHotkeyButton;
     private string? previousHotkeyText;
     private CancellationTokenSource? updateCancellation;
+    private AppRelease? pendingUpdateRelease;
     private readonly List<AudioEqualizerProfile> customAudioProfiles;
     private readonly List<Slider> audioBandSliders = new();
     private bool loadingAudioProfile;
@@ -300,27 +301,25 @@ public partial class SettingsWindow : Window
 
     private async void UpdateClick(object sender, RoutedEventArgs e)
     {
+        var releaseToInstall = pendingUpdateRelease;
         using var cancellation = new CancellationTokenSource();
         updateCancellation = cancellation;
         UpdateButton.IsEnabled = false;
         try
         {
             UpdateProgressBar.Visibility = Visibility.Collapsed;
-            UpdateStatusText.Text = "Проверяем наличие новой версии…";
-            var release = await AppUpdater.GetLatestReleaseAsync(cancellation.Token);
-            if (!AppUpdater.IsNewer(release))
+            if (releaseToInstall == null)
             {
-                UpdateStatusText.Text = $"Установлена последняя версия ({AppUpdater.CurrentVersion}).";
-                return;
-            }
+                UpdateStatusText.Text = "Проверяем наличие новой версии…";
+                var release = await AppUpdater.GetLatestReleaseAsync(cancellation.Token);
+                if (!AppUpdater.IsNewer(release))
+                {
+                    UpdateStatusText.Text = $"Установлена последняя версия ({AppUpdater.CurrentVersion}).";
+                    return;
+                }
 
-            if (System.Windows.MessageBox.Show(
-                    $"Доступна версия {release.Version}. Скачать и запустить установщик?",
-                    "Обновление RadioTray",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Information) != MessageBoxResult.Yes)
-            {
-                UpdateStatusText.Text = $"Доступна версия {release.Version}.";
+                pendingUpdateRelease = release;
+                UpdateStatusText.Text = $"Доступна новая версия RadioTray {release.Version}. Скачать и установить её сейчас?";
                 return;
             }
 
@@ -344,7 +343,7 @@ public partial class SettingsWindow : Window
                     UpdateStatusText.Text = $"Скачивание: {FormatBytes(download.BytesReceived)}";
                 }
             });
-            var installerPath = await AppUpdater.DownloadInstallerAsync(release, progress, cancellation.Token);
+            var installerPath = await AppUpdater.DownloadInstallerAsync(releaseToInstall, progress, cancellation.Token);
             UpdateProgressBar.IsIndeterminate = false;
             UpdateProgressBar.Value = 100;
             UpdateStatusText.Text = "Загрузка завершена. Запускаем установщик…";
@@ -365,7 +364,11 @@ public partial class SettingsWindow : Window
         finally
         {
             if (ReferenceEquals(updateCancellation, cancellation)) updateCancellation = null;
-            if (IsLoaded) UpdateButton.IsEnabled = true;
+            if (IsLoaded)
+            {
+                UpdateButton.Content = pendingUpdateRelease == null ? "Проверить обновления" : "Скачать и установить";
+                UpdateButton.IsEnabled = true;
+            }
         }
     }
 
