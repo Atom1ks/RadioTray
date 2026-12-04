@@ -7,6 +7,11 @@ public sealed class RadioPreferences
     public bool ResumeLastStation { get; set; }
     public bool HideOnClose { get; set; } = true;
     public int NetworkBufferMs { get; set; } = 1800;
+    public int AudioProfile { get; set; }
+    public string AudioProfileName { get; set; } = "";
+    public float AudioEqualizerPreamp { get; set; }
+    public float[] AudioEqualizerGains { get; set; } = new float[10];
+    public List<AudioEqualizerProfile> CustomAudioProfiles { get; set; } = new();
     public string TrayLeftClickAction { get; set; } = "ShowWindow";
     public string TrayRightClickAction { get; set; } = "Menu";
     public string TrayMiddleClickAction { get; set; } = "Menu";
@@ -18,5 +23,12 @@ public sealed class RadioPreferences
     public string VolumeUpHotkey { get; set; } = "Ctrl+Alt+Up";
     public string VolumeDownHotkey { get; set; } = "Ctrl+Alt+Down";
     public int VolumeStepPercent { get; set; } = 5;
-    public int SleepFadeOutSeconds { get; set; }
+}
+
+public sealed class AudioEqualizerProfile
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "";
+    public float Preamp { get; set; }
+    public float[] Gains { get; set; } = new float[10];
 }

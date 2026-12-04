@@ -54,7 +54,8 @@ public sealed class RadioTrayIcon : IDisposable
         menu.SizeChanged += (_, _) => ApplyRoundedMenuRegion();
 
         var iconPath = Path.Combine(AppContext.BaseDirectory, "radio.ico");
-        iconImage = File.Exists(iconPath) ? new Icon(iconPath) : (Icon)SystemIcons.Application.Clone();
+        var smallIconSize = Forms.SystemInformation.SmallIconSize;
+        iconImage = File.Exists(iconPath) ? new Icon(iconPath, smallIconSize.Width, smallIconSize.Height) : (Icon)SystemIcons.Application.Clone();
         icon = new Forms.NotifyIcon { Icon = iconImage, Text = "RadioTray" };
         RefreshClickActions();
         icon.Visible = true;

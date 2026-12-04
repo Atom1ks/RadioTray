@@ -48,16 +48,33 @@
               <ComboBox x:Name="BufferBox" Height="36"><ComboBoxItem Content="Быстрый · 1,2 с" Tag="1200"/><ComboBoxItem Content="Баланс · 1,8 с" Tag="1800"/><ComboBoxItem Content="Стабильный · 4 с" Tag="4000"/><ComboBoxItem Content="Надёжный · 7 с" Tag="7000"/></ComboBox>
             </StackPanel>
           </Border>
+          <TextBlock Text="КАЧЕСТВО ЗВУЧАНИЯ" FontSize="12" FontWeight="Bold" Foreground="{StaticResource Muted}" Margin="2,14,0,6"/>
+          <Grid>
+            <Border Background="{StaticResource Surface}" CornerRadius="11" Padding="11">
+              <StackPanel>
+                <TextBlock Text="Профиль звучания" FontSize="15" FontWeight="SemiBold"/>
+                <TextBlock Text="Выберите пресет или настройте 10 полос вручную. Исходное качество потока зависит от радиостанции." TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,10"/>
+                <ComboBox x:Name="AudioProfileBox" Height="36" SelectionChanged="AudioProfileChanged"/>
+                <TextBlock Text="Предусиление" FontSize="12" Foreground="{StaticResource Muted}" Margin="1,12,0,2"/>
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="58"/></Grid.ColumnDefinitions>
+                  <Slider x:Name="AudioPreampSlider" Minimum="-12" Maximum="0" Value="0" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="AudioPreampValue" Grid.Column="1" Text="0.0 дБ" FontSize="11" Foreground="{StaticResource Muted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                </Grid>
+                <TextBlock Text="ПОЛОСЫ ЭКВАЛАЙЗЕРА" FontSize="11" FontWeight="Bold" Foreground="{StaticResource Muted}" Margin="1,10,0,4"/>
+                <StackPanel x:Name="AudioBandsPanel"/>
+                <TextBlock Text="СОБСТВЕННЫЙ ПРОФИЛЬ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource Muted}" Margin="1,12,0,5"/>
+                <TextBox x:Name="AudioProfileNameBox" Height="34" Padding="8,5" VerticalContentAlignment="Center" ToolTip="Имя пользовательского профиля"/>
+                <Grid Margin="0,7,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button Content="Сохранить профиль" Click="SaveAudioProfileClick" Style="{StaticResource QuietButton}" Padding="8,7" Margin="0,0,4,0"/>
+                  <Button x:Name="RemoveAudioProfileButton" Grid.Column="1" Content="Удалить профиль" Click="RemoveAudioProfileClick" Style="{StaticResource QuietButton}" Padding="8,7" Margin="4,0,0,0" IsEnabled="False"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+          </Grid>
           <TextBlock Text="УПРАВЛЕНИЕ ГРОМКОСТЬЮ" FontSize="12" FontWeight="Bold" Foreground="{StaticResource Muted}" Margin="2,14,0,6"/>
           <Border Background="{StaticResource Surface}" CornerRadius="11" Padding="11">
             <StackPanel><TextBlock Text="Шаг горячих клавиш" FontSize="15" FontWeight="SemiBold"/><TextBlock Text="На сколько процентов менять громкость при нажатии горячих клавиш." TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,12"/>
               <ComboBox x:Name="VolumeStepBox" Height="36"><ComboBoxItem Content="Точно · 2%" Tag="2"/><ComboBoxItem Content="Обычно · 5%" Tag="5"/><ComboBoxItem Content="Быстро · 10%" Tag="10"/><ComboBoxItem Content="Очень быстро · 15%" Tag="15"/></ComboBox>
-            </StackPanel>
-          </Border>
-          <TextBlock Text="ТАЙМЕР СНА" FontSize="12" FontWeight="Bold" Foreground="{StaticResource Muted}" Margin="2,14,0,6"/>
-          <Border Background="{StaticResource Surface}" CornerRadius="11" Padding="11">
-            <StackPanel><TextBlock Text="Плавное затухание" FontSize="15" FontWeight="SemiBold"/><TextBlock Text="Постепенно уменьшает громкость перед остановкой эфира по таймеру сна." TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,12"/>
-              <ComboBox x:Name="SleepFadeBox" Height="36"><ComboBoxItem Content="Выключено" Tag="0"/><ComboBoxItem Content="5 секунд" Tag="5"/><ComboBoxItem Content="10 секунд" Tag="10"/><ComboBoxItem Content="20 секунд" Tag="20"/><ComboBoxItem Content="30 секунд" Tag="30"/></ComboBox>
             </StackPanel>
           </Border>
         </StackPanel>
@@ -108,6 +125,21 @@
       </TabItem>
     </TabControl>
     <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom"><Button Content="Отмена" Click="CancelClick" Margin="0,0,8,0" Style="{StaticResource QuietButton}" Padding="15,8"/><Button Content="Сохранить" Click="SaveClick" Style="{StaticResource AccentButton}" Padding="18,8"/></StackPanel>
+    </Grid>
+    <Grid x:Name="AudioProfileNotification" Visibility="Collapsed" Panel.ZIndex="1" Background="#B9101216">
+      <Border Width="300" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{StaticResource Raised}" BorderBrush="#46544F" BorderThickness="1" CornerRadius="14" Padding="18">
+        <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="20" ShadowDepth="4" Opacity="0.5"/></Border.Effect>
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <Ellipse Width="30" Height="30" Fill="{StaticResource Accent}" VerticalAlignment="Top" Margin="0,2,12,0"/>
+          <TextBlock Text="!" Grid.Column="0" Foreground="#10221D" FontSize="20" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,2,12,0"/>
+          <StackPanel Grid.Column="1">
+            <TextBlock Text="Нужно название" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource MainText}"/>
+            <TextBlock Text="Введите название профиля, чтобы сохранить настройки эквалайзера." TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,14"/>
+            <Button x:Name="AudioProfileNotificationButton" Content="Понятно" Click="DismissAudioProfileNotificationClick" IsDefault="True" Style="{StaticResource AccentButton}" Padding="18,7" HorizontalAlignment="Right"/>
+          </StackPanel>
+        </Grid>
+      </Border>
     </Grid>
   </Grid>
 </Window>

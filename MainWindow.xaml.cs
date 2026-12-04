@@ -105,7 +105,7 @@ public partial class MainWindow : Window
         @"(?:\badvert(?:s|ising|isements?)?\b|\bads?\b|\bad[\s_-]*(?:break|spot|vert)\b|\bcommercial(?:s)?\b|\bsponsor(?:ed|ship)?\b|\bpromo(?:tions?)?\b|\bjingles?\b|\bsweepers?\b|\bstation[\s_-]*id\b|\bwerbung\b|\bpublicit[eé]\b|\breklam\p{L}*|реклам\p{L}*|коммерческ\p{L}*|спонсор\p{L}*|джингл\p{L}*|промо\p{L}*|заставк\p{L}*|объявлени\p{L}*)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private const int CatalogPageSize = 20;
-    private const int CurrentStationCatalogVersion = 1;
+    private const int CurrentStationCatalogVersion = 2;
     private const int WmHotkey = 0x0312;
     private const int PlayPauseHotkeyId = 1;
     private const int PreviousStationHotkeyId = 2;
@@ -113,7 +113,17 @@ public partial class MainWindow : Window
     private const int VolumeUpHotkeyId = 4;
     private const int VolumeDownHotkeyId = 5;
     private const uint NoRepeatHotkeyModifier = 0x4000;
-    private const string DfmRemixesUrl = "https://hls-01-dfm.hostingradio.ru/dfmremixes/playlist.m3u8";
+    private static readonly HashSet<string> InitialStationUrls = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "https://radiorecord.hostingradio.ru/rmx96.aacp",
+        "https://radiorecord.hostingradio.ru/rus96.aacp",
+        "https://radiorecord.hostingradio.ru/rr_main96.aacp",
+        "https://radiorecord.hostingradio.ru/russianhits96.aacp",
+        "https://radiorecord.hostingradio.ru/sd9096.aacp",
+        "https://radiorecord.hostingradio.ru/tm96.aacp",
+        "https://radiorecord.hostingradio.ru/mix96.aacp",
+        "https://hls-01-dfm.hostingradio.ru/dfmremixes/playlist.m3u8"
+    };
     private readonly ObservableCollection<Station> stations = new();
     private readonly List<Station> onlineStations = [];
     private readonly string dataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadioTray", "stations.json");
@@ -121,7 +131,6 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer metadataTimer;
     private readonly DispatcherTimer stateSaveTimer;
     private readonly DispatcherTimer sleepTimer;
-    private readonly DispatcherTimer sleepFadeTimer;
     private readonly HashSet<int> registeredHotkeyIds = [];
     private HwndSource? hotkeySource;
     private IntPtr hotkeyHandle;
@@ -133,6 +142,7 @@ public partial class MainWindow : Window
     private Task<IReadOnlyList<string>>? apiServersTask;
     private CancellationTokenSource? searchCancellation;
     private CancellationTokenSource? icyCancellation;
+    private CancellationTokenSource? stationSwitchCancellation;
     private RadioPreferences preferences = new();
     private string? currentUrl;
     private int stationCatalogVersion;
@@ -157,7 +167,6 @@ public partial class MainWindow : Window
     private DateTime mediaMetadataHoldUntilUtc = DateTime.MinValue;
     private bool advertisementBreak;
     private bool advertisementBreakFromStream;
-    private bool sleepFadeActive;
     private DateTime sleepTimerEndsAtUtc = DateTime.MinValue;
 
     public MainWindow()
@@ -169,8 +178,6 @@ public partial class MainWindow : Window
         metadataTimer.Tick += (_, _) => RefreshTrackMetadata(currentMedia);
         sleepTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
         sleepTimer.Tick += SleepTimerTick;
-        sleepFadeTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
-        sleepFadeTimer.Tick += SleepFadeTimerTick;
         stateSaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(300) };
         stateSaveTimer.Tick += (_, _) => { stateSaveTimer.Stop(); SaveState(); };
         LoadState();
@@ -248,7 +255,7 @@ public partial class MainWindow : Window
                     oldTraySettings.TrayClickSettingsVersion = 2;
                     preferences = oldTraySettings;
                 }
-                VolumeSlider.Value = state?.Volume ?? 65;
+                VolumeSlider.Value = Math.Clamp(state?.Volume ?? 10, 0, 100);
             }
         }
         catch (Exception ex)
@@ -258,23 +265,28 @@ public partial class MainWindow : Window
             MessageBox.Show($"Не удалось загрузить сохранённые станции и настройки. Файл оставлен без изменений:\n{dataPath}\n\nОшибка: {ex.Message}\n\nИзменения не будут сохранены, чтобы не перезаписать данные.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
-        if (stations.Count == 0)
-        {
-            stations.Add(new() { Name = "Radio Record — Remix", Url = "https://radiorecord.hostingradio.ru/rmx96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, remix" });
-            stations.Add(new() { Name = "Radio Record — Russian Mix", Url = "https://radiorecord.hostingradio.ru/rus96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, russian" });
-            stations.Add(new() { Name = "Radio Record — Record", Url = "https://radiorecord.hostingradio.ru/rr_main96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, pop" });
-            stations.Add(new() { Name = "Radio Record — Russian Hits", Url = "https://radiorecord.hostingradio.ru/russianhits96.aacp", Country = "Россия", CountryCode = "RU", Tags = "pop, russian" });
-            stations.Add(new() { Name = "Radio Record — Супердискотека 90-х", Url = "https://radiorecord.hostingradio.ru/sd9096.aacp", Country = "Россия", CountryCode = "RU", Tags = "90s, dance" });
-            stations.Add(new() { Name = "Radio Record — Trancemission", Url = "https://radiorecord.hostingradio.ru/tm96.aacp", Country = "Россия", CountryCode = "RU", Tags = "trance, electronic" });
-            stations.Add(new() { Name = "Radio Record — Megamix", Url = "https://radiorecord.hostingradio.ru/mix96.aacp", Country = "Россия", CountryCode = "RU", Tags = "dance, electronic" });
-        }
-
+        var stateChanged = false;
         if (stationCatalogVersion < CurrentStationCatalogVersion)
         {
-            if (!stations.Any(x => string.Equals(x.Url, DfmRemixesUrl, StringComparison.OrdinalIgnoreCase)))
-                stations.Add(new() { Name = "DFM Remixes", Url = DfmRemixesUrl, Country = "Россия", CountryCode = "RU", Tags = "dance, remix, electronic" });
+            for (var index = stations.Count - 1; index >= 0; index--)
+                if (InitialStationUrls.Contains(stations[index].Url))
+                    stations.RemoveAt(index);
             stationCatalogVersion = CurrentStationCatalogVersion;
+            stateChanged = true;
         }
+
+        foreach (var station in stations)
+        {
+            if (!station.Favorite) continue;
+            station.Favorite = false;
+            stateChanged = true;
+        }
+        if (lastPlayedStation?.Favorite == true)
+        {
+            lastPlayedStation.Favorite = false;
+            stateChanged = true;
+        }
+        if (stateChanged) SaveState();
     }
 
     private void SaveState()
@@ -327,10 +339,8 @@ public partial class MainWindow : Window
             foreach (var saved in stations) saved.IsInLibrary = true;
             source = stations;
         }
-        if (favoritesOnly)
-            source = isOnlineSearch
-                ? source.Where(x => savedByUrl!.TryGetValue(x.Url, out var saved) && saved.Favorite)
-                : source.Where(x => x.Favorite);
+        if (isOnlineSearch && favoritesOnly)
+            source = source.Where(x => savedByUrl!.TryGetValue(x.Url, out var saved) && saved.Favorite);
         else if (!isOnlineSearch && query.Length > 0)
         {
             var terms = NormalizeSearchText(query).Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -358,7 +368,7 @@ public partial class MainWindow : Window
         {
             CatalogStatus.Text = isOnlineSearch
                 ? (favoritesOnly ? "В избранном пока нет найденных станций" : "Введите название или выберите жанр")
-                : favoritesOnly ? "В избранное пока ничего не добавлено" : "Откройте каталог и дважды нажмите на станцию, чтобы добавить её";
+                : "Откройте каталог и дважды нажмите на станцию, чтобы добавить её";
         }
         if (oldScrollOffset is double offset)
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => FindVisualChild<ScrollViewer>(StationList)?.ScrollToVerticalOffset(offset)));
@@ -459,7 +469,6 @@ public partial class MainWindow : Window
         }
         saved.Favorite = !saved.Favorite;
         station.Favorite = saved.Favorite;
-        station.IsInLibrary = true;
         if (lastPlayedStation?.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase) == true) lastPlayedStation.Favorite = saved.Favorite;
         SaveState(); BuildStationList();
     }
@@ -472,7 +481,7 @@ public partial class MainWindow : Window
         stations.Remove(saved);
         if (currentUrl == saved.Url)
         {
-            metadataTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
+            stationSwitchCancellation?.Cancel(); metadataTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
             if (currentMedia != null) { currentMedia.MetaChanged -= MediaMetaChanged; currentMedia.Dispose(); currentMedia = null; }
             currentUrl = null; currentStationName = null; lastPlayedStation = null; lastTrackMetadata = null; lastTrackMetadataFromPrimarySource = false; NowPlaying.Text = "Выберите станцию"; CurrentTrackText.Text = "Название песни появится здесь";
             PlaybackStatus.Text = "ГОТОВО К ВОСПРОИЗВЕДЕНИЮ"; PlayButton.Content = "▶   Слушать";
@@ -494,9 +503,19 @@ public partial class MainWindow : Window
         {
             Core.Initialize();
             var library = new LibVLC("--no-video", "--quiet");
+            library.SetUserAgent("RadioTray", "RadioTray/1.0");
             var mediaPlayer = new MediaPlayer(library);
-            mediaPlayer.Playing += (_, _) => Dispatcher.BeginInvoke(() => { PlaybackStatus.Text = "В ЭФИРЕ"; PlayButton.Content = "❚❚   Пауза"; RefreshTrackMetadata(currentMedia); });
-            mediaPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(() => PlaybackStatus.Text = "Не удалось подключиться к потоку");
+            mediaPlayer.Playing += (_, _) => Dispatcher.BeginInvoke(() =>
+            {
+                PlaybackStatus.Text = "В ЭФИРЕ";
+                PlayButton.Content = "❚❚   Пауза";
+                RefreshTrackMetadata(currentMedia);
+            });
+            mediaPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(() =>
+            {
+                ApplyPlayerVolume();
+                PlaybackStatus.Text = "Не удалось подключиться к потоку";
+            });
             return (library, mediaPlayer);
         });
         try
@@ -504,6 +523,7 @@ public partial class MainWindow : Window
             var initialized = await playerInitTask;
             vlc = initialized.Library;
             player = initialized.Player;
+            ApplyAudioProfile();
             ApplyPlayerVolume();
         }
         catch { playerInitTask = null; throw; }
@@ -511,18 +531,25 @@ public partial class MainWindow : Window
 
     private async Task PlayStationAsync(Station station)
     {
-        var savedStation = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
-        lastPlayedStation = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Favorite = savedStation?.Favorite ?? station.Favorite, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
-        selectedStation = savedStation ?? station;
-        currentUrl = station.Url;
-        NowPlaying.Text = station.Name;
-        CurrentTrackText.Text = "Ожидание названия песни…";
-        PlayButton.Content = "◌   Запуск…";
-        PlaybackStatus.Text = "ПОДГОТОВКА ПРОИГРЫВАТЕЛЯ";
-        SaveState();
+        stationSwitchCancellation?.Cancel();
+        var switchCancellation = new CancellationTokenSource();
+        stationSwitchCancellation = switchCancellation;
+        var cancellationToken = switchCancellation.Token;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var savedStation = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
+            lastPlayedStation = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Favorite = savedStation?.Favorite ?? station.Favorite, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
+            selectedStation = savedStation ?? station;
+            currentUrl = station.Url;
+            NowPlaying.Text = station.Name;
+            CurrentTrackText.Text = "Ожидание названия песни…";
+            PlayButton.Content = "◌   Запуск…";
+            PlaybackStatus.Text = "ПОДГОТОВКА ПРОИГРЫВАТЕЛЯ";
+            SaveState();
             await EnsurePlayerAsync();
+            cancellationToken.ThrowIfCancellationRequested();
             metadataTimer.Stop();
             icyCancellation?.Cancel();
             player!.Stop();
@@ -543,17 +570,27 @@ public partial class MainWindow : Window
             currentMedia = new Media(vlc!, new Uri(station.Url));
             currentMedia.AddOption($":network-caching={preferences.NetworkBufferMs}");
             currentMedia.MetaChanged += MediaMetaChanged;
-            player.Play(currentMedia);
             ApplyPlayerVolume();
+            player.Play(currentMedia);
             metadataTimer.Start();
             StartIcyMetadataMonitor(station);
             RefreshTrackMetadata(currentMedia);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
+            ApplyPlayerVolume();
             PlaybackStatus.Text = "ОШИБКА ЗАПУСКА ПРОИГРЫВАТЕЛЯ";
             PlayButton.Content = "▶   Повторить";
             System.Diagnostics.Debug.WriteLine(ex);
+        }
+        finally
+        {
+            if (ReferenceEquals(stationSwitchCancellation, switchCancellation))
+                stationSwitchCancellation = null;
+            switchCancellation.Dispose();
         }
     }
 
@@ -561,6 +598,8 @@ public partial class MainWindow : Window
     {
         if (player?.IsPlaying == true)
         {
+            stationSwitchCancellation?.Cancel();
+            ApplyPlayerVolume();
             metadataTimer.Stop(); icyCancellation?.Cancel(); player.Pause(); PlayButton.Content = "▶   Продолжить"; PlaybackStatus.Text = "ПАУЗА"; return;
         }
         var station = selectedStation ?? (currentUrl != null ? stations.FirstOrDefault(x => x.Url == currentUrl) : stations.FirstOrDefault());
@@ -572,7 +611,6 @@ public partial class MainWindow : Window
     public void StartSleepTimer(int minutes)
     {
         if (minutes <= 0) return;
-        StopSleepFade();
         sleepTimerEndsAtUtc = DateTime.UtcNow.AddMinutes(minutes);
         sleepTimer.Stop();
         sleepTimer.Start();
@@ -583,7 +621,6 @@ public partial class MainWindow : Window
     {
         sleepTimer.Stop();
         sleepTimerEndsAtUtc = DateTime.MinValue;
-        StopSleepFade();
         tray?.SetSleepTimerText(null);
     }
 
@@ -595,39 +632,13 @@ public partial class MainWindow : Window
             FinishSleepTimer();
             return;
         }
-        if (preferences.SleepFadeOutSeconds > 0 && remaining.TotalSeconds <= preferences.SleepFadeOutSeconds)
-        {
-            if (!sleepFadeActive)
-            {
-                sleepFadeActive = true;
-                sleepFadeTimer.Start();
-            }
-            ApplyPlayerVolume();
-        }
-        else if (sleepFadeActive)
-            StopSleepFade();
         UpdateSleepTimerText();
-    }
-
-    private void SleepFadeTimerTick(object? sender, EventArgs e)
-    {
-        var remaining = sleepTimerEndsAtUtc - DateTime.UtcNow;
-        if (remaining <= TimeSpan.Zero)
-        {
-            FinishSleepTimer();
-            return;
-        }
-        if (preferences.SleepFadeOutSeconds <= 0 || remaining.TotalSeconds > preferences.SleepFadeOutSeconds)
-        {
-            StopSleepFade();
-            return;
-        }
-        ApplyPlayerVolume();
     }
 
     private void FinishSleepTimer()
     {
         CancelSleepTimer();
+        stationSwitchCancellation?.Cancel();
         metadataTimer.Stop();
         icyCancellation?.Cancel();
         player?.Stop();
@@ -635,20 +646,48 @@ public partial class MainWindow : Window
         PlaybackStatus.Text = "ТАЙМЕР СНА · ЭФИР ОСТАНОВЛЕН";
     }
 
-    private void StopSleepFade()
-    {
-        sleepFadeTimer.Stop();
-        sleepFadeActive = false;
-        ApplyPlayerVolume();
-    }
-
     private void ApplyPlayerVolume()
     {
         if (player == null) return;
-        var multiplier = 1d;
-        if (sleepFadeActive && preferences.SleepFadeOutSeconds > 0)
-            multiplier = Math.Clamp((sleepTimerEndsAtUtc - DateTime.UtcNow).TotalSeconds / preferences.SleepFadeOutSeconds, 0d, 1d);
-        player.Volume = (int)Math.Round(VolumeSlider.Value * multiplier);
+        player.Volume = (int)Math.Round(VolumeSlider.Value);
+    }
+
+    private void ApplyAudioProfile()
+    {
+        if (player == null) return;
+        var profileId = string.IsNullOrWhiteSpace(preferences.AudioProfileName)
+            ? AudioEqualizerProfiles.GetLegacyId(preferences.AudioProfile)
+            : preferences.AudioProfileName;
+        if (profileId == "original")
+        {
+            player.UnsetEqualizer();
+            return;
+        }
+
+        var preset = AudioEqualizerProfiles.Find(profileId);
+        var customProfile = profileId.StartsWith("custom:", StringComparison.Ordinal)
+            ? preferences.CustomAudioProfiles?.FirstOrDefault(profile => profile.Id == profileId[7..])
+            : null;
+        var gains = profileId == AudioEqualizerProfiles.ManualId
+            ? preferences.AudioEqualizerGains
+            : preset?.Gains ?? customProfile?.Gains;
+        var preamp = profileId == AudioEqualizerProfiles.ManualId
+            ? preferences.AudioEqualizerPreamp
+            : preset?.Preamp ?? customProfile?.Preamp ?? 0f;
+        if (gains == null)
+        {
+            player.UnsetEqualizer();
+            return;
+        }
+
+        using var equalizer = new Equalizer();
+        equalizer.SetPreamp(Math.Clamp(float.IsFinite(preamp) ? preamp : 0f, -12f, 0f));
+        for (uint band = 0; band < Math.Min((uint)gains.Length, equalizer.BandCount); band++)
+        {
+            var gain = gains[band];
+            equalizer.SetAmp(Math.Clamp(float.IsFinite(gain) ? gain : 0f, -12f, 12f), band);
+        }
+        player.SetEqualizer(equalizer);
     }
 
     private void UpdateSleepTimerText()
@@ -1416,6 +1455,13 @@ public partial class MainWindow : Window
         ScheduleOnlineSearch();
     }
 
+    private void FavoritesFilterClick(object sender, RoutedEventArgs e)
+    {
+        if (!isOnlineSearch) return;
+        favoritesOnly = FavoritesFilterButton.IsChecked == true;
+        BuildStationList();
+    }
+
     private void SearchBoxKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key != Key.Enter || !isOnlineSearch) return;
@@ -1429,6 +1475,7 @@ public partial class MainWindow : Window
     {
         isOnlineSearch = !isOnlineSearch;
         favoritesOnly = false;
+        FavoritesFilterButton.IsChecked = false;
         UpdateCatalogControls();
         if (isOnlineSearch)
         {
@@ -1468,6 +1515,7 @@ public partial class MainWindow : Window
         onlineStations.Clear();
         isOnlineSearch = false;
         favoritesOnly = false;
+        FavoritesFilterButton.IsChecked = false;
         GenreBox.SelectedIndex = 0;
         CountryBox.SelectedIndex = 0;
         SearchBox.Clear();
@@ -1657,6 +1705,8 @@ public partial class MainWindow : Window
         ModeToggleButton.Content = isOnlineSearch ? "Каталог" : "Библиотека";
         GenreBox.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
         CountryBox.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        FavoritesFilterButton.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        SearchFilterColumn.Width = isOnlineSearch ? new GridLength(34) : new GridLength(0);
     }
 
     private void CatalogFilterChanged(object sender, SelectionChangedEventArgs e)
@@ -1820,13 +1870,19 @@ public partial class MainWindow : Window
         {
             StartWithWindows = preferences.StartWithWindows, StartMinimized = preferences.StartMinimized,
             ResumeLastStation = preferences.ResumeLastStation, HideOnClose = preferences.HideOnClose,
-            NetworkBufferMs = preferences.NetworkBufferMs, TrayLeftClickAction = preferences.TrayLeftClickAction,
+            NetworkBufferMs = preferences.NetworkBufferMs, AudioProfile = preferences.AudioProfile,
+            AudioProfileName = preferences.AudioProfileName, AudioEqualizerPreamp = preferences.AudioEqualizerPreamp,
+            AudioEqualizerGains = preferences.AudioEqualizerGains.ToArray(),
+            CustomAudioProfiles = preferences.CustomAudioProfiles.Select(profile => new AudioEqualizerProfile
+            {
+                Id = profile.Id, Name = profile.Name, Preamp = profile.Preamp, Gains = profile.Gains.ToArray()
+            }).ToList(),
+            TrayLeftClickAction = preferences.TrayLeftClickAction,
             TrayRightClickAction = preferences.TrayRightClickAction, TrayMiddleClickAction = preferences.TrayMiddleClickAction,
             TrayClickSettingsVersion = preferences.TrayClickSettingsVersion, GlobalHotkeysEnabled = preferences.GlobalHotkeysEnabled,
             PlayPauseHotkey = preferences.PlayPauseHotkey, PreviousStationHotkey = preferences.PreviousStationHotkey,
             NextStationHotkey = preferences.NextStationHotkey, VolumeUpHotkey = preferences.VolumeUpHotkey,
-            VolumeDownHotkey = preferences.VolumeDownHotkey, VolumeStepPercent = preferences.VolumeStepPercent,
-            SleepFadeOutSeconds = preferences.SleepFadeOutSeconds
+            VolumeDownHotkey = preferences.VolumeDownHotkey, VolumeStepPercent = preferences.VolumeStepPercent
         }) { Owner = this };
         if (dialog.ShowDialog() != true)
         {
@@ -1834,6 +1890,7 @@ public partial class MainWindow : Window
             return;
         }
         preferences = dialog.Preferences;
+        ApplyAudioProfile();
         tray?.RefreshClickActions();
         if (!RegisterGlobalHotkeys() && preferences.GlobalHotkeysEnabled)
             MessageBox.Show("Некоторые горячие клавиши не удалось включить: эти сочетания уже используются другой программой.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1919,7 +1976,7 @@ public partial class MainWindow : Window
         {
             e.Cancel = true; HideToTray(); return;
         }
-        tray?.Dispose(); metadataTimer.Stop(); sleepTimer.Stop(); sleepFadeTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
+        stationSwitchCancellation?.Cancel(); tray?.Dispose(); metadataTimer.Stop(); sleepTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
         hotkeySource?.RemoveHook(GlobalHotkeyHook);
         UnregisterGlobalHotkeys();
         if (currentMedia != null) { currentMedia.MetaChanged -= MediaMetaChanged; currentMedia.Dispose(); currentMedia = null; }
@@ -1933,7 +1990,7 @@ public partial class MainWindow : Window
         public List<Station>? Stations { get; set; }
         public Station? LastStation { get; set; }
         public string? CurrentUrl { get; set; }
-        public int Volume { get; set; } = 65;
+        public int Volume { get; set; } = 10;
         public RadioPreferences? Preferences { get; set; }
         public int StationCatalogVersion { get; set; }
     }
