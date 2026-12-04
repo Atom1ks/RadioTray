@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+**/Output/
+.idea/
+.vs/
+
+/LibVLCSharp*.dll
+/RadioTray.deps.json
+/RadioTray.dll
+/RadioTray.exe
+/RadioTray.runtimeconfig.json
+/libvlc/
