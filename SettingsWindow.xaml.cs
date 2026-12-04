@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -14,6 +15,7 @@ public partial class SettingsWindow : Window
     public SettingsWindow(RadioPreferences current)
     {
         InitializeComponent();
+        InstalledVersionText.Text = $"Установленная версия: {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "неизвестно"}";
         StartupBox.IsChecked = current.StartWithWindows;
         MinimizedBox.IsChecked = current.StartMinimized;
         ResumeBox.IsChecked = current.ResumeLastStation;
@@ -113,6 +115,47 @@ public partial class SettingsWindow : Window
     }
 
     private void WindowCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    private async void UpdateClick(object sender, RoutedEventArgs e)
+    {
+        UpdateButton.IsEnabled = false;
+        try
+        {
+            UpdateStatusText.Text = "Проверяем наличие новой версии…";
+            var release = await AppUpdater.GetLatestReleaseAsync();
+            if (!AppUpdater.IsNewer(release))
+            {
+                UpdateStatusText.Text = $"Установлена последняя версия ({AppUpdater.CurrentVersion}).";
+                return;
+            }
+
+            if (System.Windows.MessageBox.Show(
+                    $"Доступна версия {release.Version}. Скачать и запустить установщик?",
+                    "Обновление RadioTray",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Information) != MessageBoxResult.Yes)
+            {
+                UpdateStatusText.Text = $"Доступна версия {release.Version}.";
+                return;
+            }
+
+            UpdateStatusText.Text = "Скачиваем установщик…";
+            var installerPath = await AppUpdater.DownloadInstallerAsync(release);
+            AppUpdater.StartInstaller(installerPath);
+            if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow)
+                mainWindow.ExitApplication();
+            else
+                System.Windows.Application.Current.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusText.Text = $"Не удалось обновить приложение: {ex.Message}";
+        }
+        finally
+        {
+            if (IsLoaded) UpdateButton.IsEnabled = true;
+        }
+    }
 
 
     private void StartupToggled(object sender, RoutedEventArgs e) => UpdateOptionAvailability();

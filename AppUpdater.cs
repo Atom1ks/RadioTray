@@ -1,0 +1,164 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace RadioTray;
+
+internal sealed record AppRelease(Version Version, Uri InstallerUrl, string? Sha256);
+
+internal static class AppUpdater
+{
+    private const string LatestReleaseUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases/latest";
+    private const string InstallerFileName = "RadioTray-Setup.exe";
+    private const long MaximumInstallerSize = 256L * 1024 * 1024;
+    private static readonly HttpClient Http = CreateHttpClient();
+
+    internal static Version CurrentVersion => NormalizeVersion(
+        Assembly.GetEntryAssembly()?.GetName().Version ?? new Version(1, 0, 0, 0));
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RadioTray", "1.0"));
+        client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        return client;
+    }
+
+    internal static async Task<AppRelease> GetLatestReleaseAsync(CancellationToken cancellationToken = default)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        using var response = await Http.GetAsync(LatestReleaseUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            throw new InvalidOperationException("GitHub Release не найден или репозиторий недоступен. Для автообновления нужен публичный релиз с установщиком.");
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+        var root = document.RootElement;
+        var tag = root.TryGetProperty("tag_name", out var tagElement) ? tagElement.GetString() : null;
+        if (string.IsNullOrWhiteSpace(tag) || !TryParseVersion(tag, out var version))
+            throw new InvalidDataException("В GitHub Release указана некорректная версия.");
+
+        if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("В GitHub Release нет установщика RadioTray.");
+
+        var asset = assets.EnumerateArray().FirstOrDefault(item =>
+            item.TryGetProperty("name", out var name) &&
+            string.Equals(name.GetString(), InstallerFileName, StringComparison.OrdinalIgnoreCase));
+        if (asset.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("В GitHub Release отсутствует файл RadioTray-Setup.exe.");
+
+        var downloadUrlText = asset.TryGetProperty("browser_download_url", out var urlElement) ? urlElement.GetString() : null;
+        if (!Uri.TryCreate(downloadUrlText, UriKind.Absolute, out var downloadUrl) || downloadUrl.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidDataException("В релизе указан некорректный адрес установщика.");
+
+        var sha256 = ReadSha256(asset);
+        return new AppRelease(version, downloadUrl, sha256);
+    }
+
+    internal static bool IsNewer(AppRelease release) => release.Version > CurrentVersion;
+
+    internal static async Task<string> DownloadInstallerAsync(AppRelease release, CancellationToken cancellationToken = default)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        using var response = await Http.GetAsync(release.InstallerUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentLength > MaximumInstallerSize)
+            throw new InvalidDataException("Размер установщика превышает допустимый предел.");
+
+        var destination = Path.Combine(Path.GetTempPath(), $"RadioTray-Setup-{release.Version}.exe");
+        try
+        {
+            await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
+            await using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            using var hash = release.Sha256 == null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[81920];
+            long totalBytes = 0;
+            int bytesRead;
+            while ((bytesRead = await source.ReadAsync(buffer.AsMemory(), timeout.Token)) > 0)
+            {
+                totalBytes += bytesRead;
+                if (totalBytes > MaximumInstallerSize)
+                    throw new InvalidDataException("Размер установщика превышает допустимый предел.");
+                hash?.AppendData(buffer, 0, bytesRead);
+                await output.WriteAsync(buffer.AsMemory(0, bytesRead), timeout.Token);
+            }
+
+            await output.FlushAsync(timeout.Token);
+            if (totalBytes < 1024)
+                throw new InvalidDataException("Скачанный файл слишком мал и не похож на установщик.");
+            if (hash != null && !CryptographicOperations.FixedTimeEquals(Convert.FromHexString(release.Sha256!), hash.GetHashAndReset()))
+                throw new InvalidDataException("Контрольная сумма установщика не совпадает с опубликованной в GitHub.");
+        }
+        catch
+        {
+            try { File.Delete(destination); }
+            catch { }
+            throw;
+        }
+
+        await using (var installer = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (installer.ReadByte() != 'M' || installer.ReadByte() != 'Z')
+            {
+                File.Delete(destination);
+                throw new InvalidDataException("Скачанный файл не является Windows-установщиком.");
+            }
+        }
+
+        return destination;
+    }
+
+    internal static void StartInstaller(string installerPath)
+    {
+        Process.Start(new ProcessStartInfo(installerPath) { UseShellExecute = true });
+    }
+
+    private static bool TryParseVersion(string tag, out Version version)
+    {
+        var value = tag.Trim();
+        if (value.StartsWith('v') || value.StartsWith('V')) value = value[1..];
+        if (Version.TryParse(value, out var parsed))
+        {
+            version = NormalizeVersion(parsed);
+            return true;
+        }
+
+        version = new Version(0, 0, 0, 0);
+        return false;
+    }
+
+    private static Version NormalizeVersion(Version version) =>
+        new(version.Major, version.Minor, Math.Max(version.Build, 0), Math.Max(version.Revision, 0));
+
+    private static string? ReadSha256(JsonElement asset)
+    {
+        if (!asset.TryGetProperty("digest", out var digestElement) || digestElement.ValueKind != JsonValueKind.String)
+            return null;
+
+        var digest = digestElement.GetString();
+        if (string.IsNullOrWhiteSpace(digest)) return null;
+        const string prefix = "sha256:";
+        if (!digest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Для установщика опубликована неподдерживаемая контрольная сумма.");
+
+        var value = digest[prefix.Length..];
+        try
+        {
+            if (Convert.FromHexString(value).Length != 32)
+                throw new InvalidDataException("В релизе указана некорректная контрольная сумма установщика.");
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidDataException("В релизе указана некорректная контрольная сумма установщика.", ex);
+        }
+
+        return value;
+    }
+}
