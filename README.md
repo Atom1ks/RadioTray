@@ -21,6 +21,16 @@ dotnet publish -c Release -r win-x64 --self-contained true
 
 Исполняемый файл будет в `bin\Release\net8.0-windows\win-x64\publish\RadioTray.exe`.
 
+## Установщик Windows
+
+Для сборки установщика нужны .NET 8 SDK и Inno Setup 6. Установите Inno Setup, затем из папки проекта выполните:
+
+```powershell
+.\build-installer.ps1
+```
+
+Готовый установщик `RadioTray-Setup.exe` появится в папке `Output`. Он устанавливает приложение вместе с .NET runtime и LibVLC, создает ярлык в меню «Пуск» и предлагает создать ярлык на рабочем столе.
+
 ## Возможности
 
 - Список стартовых станций Radio Record; поиск, избранное, удаление и добавление собственных HTTP(S) URL потоков.
