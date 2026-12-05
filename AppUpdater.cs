@@ -124,7 +124,11 @@ internal static class AppUpdater
 
     internal static void StartInstaller(string installerPath)
     {
-        Process.Start(new ProcessStartInfo(installerPath) { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo(installerPath)
+        {
+            Arguments = "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+            UseShellExecute = true
+        });
     }
 
     private static bool TryParseVersion(string tag, out Version version)

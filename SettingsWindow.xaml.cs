@@ -346,7 +346,7 @@ public partial class SettingsWindow : Window
             var installerPath = await AppUpdater.DownloadInstallerAsync(releaseToInstall, progress, cancellation.Token);
             UpdateProgressBar.IsIndeterminate = false;
             UpdateProgressBar.Value = 100;
-            UpdateStatusText.Text = "Загрузка завершена. Запускаем установщик…";
+            UpdateStatusText.Text = "Загрузка завершена. Устанавливаем обновление… RadioTray закроется и запустится снова после установки.";
             AppUpdater.StartInstaller(installerPath);
             if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow)
                 mainWindow.ExitApplication();

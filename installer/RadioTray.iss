@@ -39,4 +39,4 @@ Name: "{autoprograms}\RadioTray"; Filename: "{app}\RadioTray.exe"; WorkingDir: "
 Name: "{autodesktop}\RadioTray"; Filename: "{app}\RadioTray.exe"; WorkingDir: "{app}"; IconFilename: "{app}\radio.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\RadioTray.exe"; Description: "Запустить RadioTray"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\RadioTray.exe"; Description: "Запустить RadioTray"; Flags: nowait postinstall
