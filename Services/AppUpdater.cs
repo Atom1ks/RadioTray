@@ -10,6 +10,7 @@ namespace RadioTray;
 
 internal sealed record AppRelease(Version Version, Uri InstallerUrl, string? Sha256);
 internal sealed record InstallerDownloadProgress(long BytesReceived, long? TotalBytes);
+internal sealed record AppUpdateCheckResult(AppRelease? Release, bool IsUpToDate, string? Error);
 
 internal static class AppUpdater
 {
@@ -17,6 +18,8 @@ internal static class AppUpdater
     private const string InstallerFileName = "RadioTray-Setup.exe";
     private const long MaximumInstallerSize = 256L * 1024 * 1024;
     private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly object StartupCheckLock = new();
+    private static Task<AppUpdateCheckResult>? startupCheckTask;
 
     internal static Version CurrentVersion => NormalizeVersion(
         Assembly.GetEntryAssembly()?.GetName().Version ?? new Version(1, 0, 0, 0));
@@ -63,6 +66,26 @@ internal static class AppUpdater
     }
 
     internal static bool IsNewer(AppRelease release) => release.Version > CurrentVersion;
+
+    internal static Task<AppUpdateCheckResult> CheckForUpdatesAtStartupAsync()
+    {
+        lock (StartupCheckLock)
+            return startupCheckTask ??= CheckForUpdatesAtStartupCoreAsync();
+    }
+
+    private static async Task<AppUpdateCheckResult> CheckForUpdatesAtStartupCoreAsync()
+    {
+        try
+        {
+            var release = await GetLatestReleaseAsync().ConfigureAwait(false);
+            var isNewer = IsNewer(release);
+            return new AppUpdateCheckResult(isNewer ? release : null, !isNewer, null);
+        }
+        catch (Exception ex)
+        {
+            return new AppUpdateCheckResult(null, false, ex.Message);
+        }
+    }
 
     internal static async Task<string> DownloadInstallerAsync(
         AppRelease release,

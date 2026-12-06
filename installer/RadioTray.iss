@@ -17,7 +17,7 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 OutputDir=..\Output
 OutputBaseFilename=RadioTray-Setup
-SetupIconFile=..\radio.ico
+SetupIconFile=..\Assets\radio.ico
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
@@ -35,8 +35,8 @@ Name: "desktopicon"; Description: "Создать значок на рабоче
 Source: "..\Output\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\RadioTray"; Filename: "{app}\RadioTray.exe"; WorkingDir: "{app}"; IconFilename: "{app}\radio.ico"
-Name: "{autodesktop}\RadioTray"; Filename: "{app}\RadioTray.exe"; WorkingDir: "{app}"; IconFilename: "{app}\radio.ico"; Tasks: desktopicon
+Name: "{autoprograms}\RadioTray"; Filename: "{app}\RadioTray.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Assets\radio.ico"
+Name: "{autodesktop}\RadioTray"; Filename: "{app}\RadioTray.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Assets\radio.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\RadioTray.exe"; Description: "Запустить RadioTray"; Flags: nowait postinstall

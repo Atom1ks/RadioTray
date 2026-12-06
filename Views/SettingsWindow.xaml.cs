@@ -20,6 +20,7 @@ public partial class SettingsWindow : Window
     {
         InitializeComponent();
         Closed += (_, _) => updateCancellation?.Cancel();
+        Loaded += async (_, _) => await ShowStartupUpdateCheckAsync();
         customAudioProfiles = (current.CustomAudioProfiles ?? new List<AudioEqualizerProfile>())
             .Select(CloneAudioProfile).ToList();
         InitializeAudioEqualizer(current);
@@ -34,6 +35,7 @@ public partial class SettingsWindow : Window
         SelectAction(TrayLeftClickBox, current.TrayLeftClickAction);
         SelectAction(TrayRightClickBox, current.TrayRightClickAction);
         SelectAction(TrayMiddleClickBox, current.TrayMiddleClickAction);
+        SelectAction(TrayDoubleClickBox, current.TrayDoubleClickAction);
         PlayPauseHotkeyButton.Content = FormatHotkey(current.PlayPauseHotkey);
         PreviousStationHotkeyButton.Content = FormatHotkey(current.PreviousStationHotkey);
         NextStationHotkeyButton.Content = FormatHotkey(current.NextStationHotkey);
@@ -41,6 +43,39 @@ public partial class SettingsWindow : Window
         VolumeDownHotkeyButton.Content = FormatHotkey(current.VolumeDownHotkey);
         UpdateHotkeyAvailability();
         UpdateOptionAvailability();
+    }
+
+    private async Task ShowStartupUpdateCheckAsync()
+    {
+        UpdateStatusText.Text = "Проверяем наличие новой версии…";
+        UpdateButton.IsEnabled = false;
+        try
+        {
+            var result = await AppUpdater.CheckForUpdatesAtStartupAsync();
+            if (!IsLoaded) return;
+
+            if (result.Release != null)
+            {
+                pendingUpdateRelease = result.Release;
+                UpdateStatusText.Text = $"Доступна новая версия RadioTray {result.Release.Version}. Скачать и установить её сейчас?";
+            }
+            else if (result.IsUpToDate)
+            {
+                UpdateStatusText.Text = $"Установлена последняя версия ({AppUpdater.CurrentVersion}).";
+            }
+            else
+            {
+                UpdateStatusText.Text = "Не удалось автоматически проверить обновления. Нажмите кнопку, чтобы повторить проверку.";
+            }
+        }
+        finally
+        {
+            if (IsLoaded)
+            {
+                UpdateButton.Content = pendingUpdateRelease == null ? "Проверить обновления" : "Скачать и установить";
+                UpdateButton.IsEnabled = true;
+            }
+        }
     }
 
     private static string FormatHotkey(string? shortcut) => string.IsNullOrWhiteSpace(shortcut)
@@ -395,7 +430,6 @@ public partial class SettingsWindow : Window
     {
         var enabled = StartupBox?.IsChecked == true;
         if (MinimizedBox != null) MinimizedBox.IsEnabled = enabled;
-        if (ResumeBox != null) ResumeBox.IsEnabled = enabled;
     }
 
     private void SaveClick(object sender, RoutedEventArgs e)
@@ -439,10 +473,11 @@ public partial class SettingsWindow : Window
             AudioEqualizerGains = audioBandSliders.Select(slider => (float)slider.Value).ToArray(),
             CustomAudioProfiles = customAudioProfiles.Select(CloneAudioProfile).ToList(),
             VolumeStepPercent = int.TryParse(volumeStep, out var step) ? step : 5,
-            TrayLeftClickAction = (TrayLeftClickBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ShowWindow",
+            TrayLeftClickAction = (TrayLeftClickBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "HideWindow",
             TrayRightClickAction = (TrayRightClickBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Menu",
             TrayMiddleClickAction = (TrayMiddleClickBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Menu",
-            TrayClickSettingsVersion = 2
+            TrayDoubleClickAction = (TrayDoubleClickBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "HideWindow",
+            TrayClickSettingsVersion = 3
         };
         DialogResult = true;
     }

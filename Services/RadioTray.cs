@@ -15,6 +15,7 @@ public sealed class RadioTrayIcon : IDisposable
     private readonly MainWindow mainWindow;
     private readonly Func<RadioPreferences> preferencesProvider;
     private readonly Forms.ToolStripMenuItem sleepTimerMenuItem;
+    private bool ignoreNextLeftMouseUp;
 
     public RadioTrayIcon(MainWindow window, Func<RadioPreferences> getPreferences)
     {
@@ -53,13 +54,14 @@ public sealed class RadioTrayIcon : IDisposable
         menu.HandleCreated += (_, _) => ApplyRoundedMenuRegion();
         menu.SizeChanged += (_, _) => ApplyRoundedMenuRegion();
 
-        var iconPath = Path.Combine(AppContext.BaseDirectory, "radio.ico");
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "radio.ico");
         var smallIconSize = Forms.SystemInformation.SmallIconSize;
         iconImage = File.Exists(iconPath) ? new Icon(iconPath, smallIconSize.Width, smallIconSize.Height) : (Icon)SystemIcons.Application.Clone();
         icon = new Forms.NotifyIcon { Icon = iconImage, Text = "RadioTray" };
         RefreshClickActions();
         icon.Visible = true;
         icon.MouseUp += TrayMouseUp;
+        icon.MouseDoubleClick += TrayMouseDoubleClick;
 
     }
 
@@ -81,6 +83,12 @@ public sealed class RadioTrayIcon : IDisposable
         var preferences = preferencesProvider();
         if (e.Button == Forms.MouseButtons.Left)
         {
+            if (ignoreNextLeftMouseUp)
+            {
+                ignoreNextLeftMouseUp = false;
+                return;
+            }
+
             PerformAction(preferences.TrayLeftClickAction);
             return;
         }
@@ -89,6 +97,15 @@ public sealed class RadioTrayIcon : IDisposable
             PerformAction(preferences.TrayRightClickAction);
         else if (e.Button == Forms.MouseButtons.Middle)
             PerformAction(preferences.TrayMiddleClickAction);
+    }
+
+    private void TrayMouseDoubleClick(object? sender, Forms.MouseEventArgs e)
+    {
+        if (e.Button == Forms.MouseButtons.Left)
+        {
+            ignoreNextLeftMouseUp = true;
+            PerformAction(preferencesProvider().TrayDoubleClickAction);
+        }
     }
 
     public void RefreshClickActions()
@@ -107,6 +124,7 @@ public sealed class RadioTrayIcon : IDisposable
     {
         switch (action)
         {
+            case "HideWindow": mainWindow.HideFromTray(); break;
             case "ShowWindow": mainWindow.ShowFromTray(); break;
             case "PauseResume": mainWindow.TogglePlayback(); break;
             case "NextStation": mainWindow.SkipStationFromTray(1); break;
