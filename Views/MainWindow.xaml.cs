@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Net;
@@ -17,12 +18,13 @@ using System.Windows.Threading;
 using LibVLCSharp.Shared;
 using Microsoft.Win32;
 using YoutubeExplode;
+using YoutubeExplode.Common;
+using YoutubeExplode.Search;
 using YoutubeExplode.Videos.Streams;
 using Application = System.Windows.Application;
 using Button = System.Windows.Controls.Button;
 using ComboBox = System.Windows.Controls.ComboBox;
 using KeyEventArgs = System.Windows.Input.KeyEventArgs;
-using MessageBox = System.Windows.MessageBox;
 
 namespace RadioTray;
 
@@ -30,6 +32,7 @@ public partial class MainWindow : Window
 {
     private static readonly HttpClient DirectoryHttp = CreateDirectoryClient();
     private static readonly HttpClient MetadataHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient StationHealthHttp = CreateStationHealthClient();
     private static readonly string[] ApiFallbacks = ["de1.api.radio-browser.info", "de2.api.radio-browser.info", "nl1.api.radio-browser.info"];
     private static readonly string[] PreferredTrackTitleKeys = ["songtitle", "song_title", "currenttrack", "current_track", "currenttracktitle", "current_track_title", "currentsong", "current_song", "nowplaying", "now_playing", "currentlyplaying", "currently_playing", "yp_currently_playing"];
     private static readonly string[] FallbackTrackTitleKeys = ["tracktitle", "track_title", "trackname", "track_name", "songname", "song_name", "song", "track", "title"];
@@ -101,6 +104,10 @@ public partial class MainWindow : Window
         ".aac", ".aacp", ".mp3", ".m3u", ".m3u8", ".pls", ".ogg", ".opus", ".flac", ".wma", ".m4a", ".wav"
     };
     private static readonly SemaphoreSlim DfmStationDirectorySemaphore = new(1, 1);
+    private static readonly SemaphoreSlim YouTubePlaylistThumbnailLoadLimit = new(3);
+    private const int YouTubeThumbnailCacheLimit = 256;
+    private const int YouTubePlaylistThumbnailCacheLimit = 128;
+    private static readonly ConcurrentDictionary<string, BitmapImage> YouTubeThumbnailCache = new(StringComparer.Ordinal);
     private static IReadOnlyList<DfmStationInfo>? dfmStationDirectory;
     private sealed record DfmStationInfo(string Title, string Slug, string Url);
     private sealed record YouTubePlaylistTrack(string Id, string Title, string ThumbnailUrl);
@@ -110,6 +117,18 @@ public partial class MainWindow : Window
         @"(?:\badvert(?:s|ising|isements?)?\b|\bads?\b|\bad[\s_-]*(?:break|spot|vert)\b|\bcommercial(?:s)?\b|\bsponsor(?:ed|ship)?\b|\bpromo(?:tions?)?\b|\bjingles?\b|\bsweepers?\b|\bstation[\s_-]*id\b|\bwerbung\b|\bpublicit[eé]\b|\breklam\p{L}*|реклам\p{L}*|коммерческ\p{L}*|спонсор\p{L}*|джингл\p{L}*|промо\p{L}*|заставк\p{L}*|объявлени\p{L}*)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private const int CatalogPageSize = 20;
+    private const int YouTubePlaylistPageSize = 6;
+    private sealed record YouTubePlaylistGenre(string Id, string SearchQuery);
+    private static readonly YouTubePlaylistGenre[] YouTubePlaylistGenres =
+    [
+        new("all", "music playlist mix"),
+        new("pop", "pop music playlist"),
+        new("rock", "rock music playlist"),
+        new("electronic", "electronic dance music playlist"),
+        new("hiphop", "hip hop rap music playlist"),
+        new("jazz", "jazz music playlist"),
+        new("classical", "classical music playlist")
+    ];
     private const int CurrentStationCatalogVersion = 2;
     private const int WmHotkey = 0x0312;
     private const int PlayPauseHotkeyId = 1;
@@ -131,12 +150,24 @@ public partial class MainWindow : Window
     };
     private readonly ObservableCollection<Station> stations = new();
     private readonly List<Station> youtubePlaylists = [];
+    private readonly List<Station> blacklistedStations = [];
+    private readonly HashSet<string> blacklistedStationUrls = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> blacklistedStationIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Station> onlineStations = [];
+    private readonly Dictionary<string, Task<BitmapSource?>> youtubePlaylistThumbnailTasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, BitmapSource> youtubePlaylistThumbnailCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> youtubePlaylistThumbnailCacheOrder = new();
+    private HashSet<string>? knownYouTubePlaylistIds;
+    private ItemsPanelTemplate? defaultStationListItemsPanel;
+    private DataTemplate? defaultStationListItemTemplate;
+    private Style? defaultStationListItemContainerStyle;
+    private readonly Dictionary<string, int> stationHealthFailures = new(StringComparer.OrdinalIgnoreCase);
     private readonly string dataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadioTray", "stations.json");
     private readonly DispatcherTimer searchTimer;
     private readonly DispatcherTimer metadataTimer;
     private readonly DispatcherTimer stateSaveTimer;
     private readonly DispatcherTimer sleepTimer;
+    private readonly DispatcherTimer stationHealthTimer;
     private readonly HashSet<int> registeredHotkeyIds = [];
     private HwndSource? hotkeySource;
     private IntPtr hotkeyHandle;
@@ -144,7 +175,6 @@ public partial class MainWindow : Window
     private LibVLC? vlc;
     private MediaPlayer? player;
     private Media? currentMedia;
-    private string? temporaryYouTubeAudioPath;
     private Task<(LibVLC Library, MediaPlayer Player)>? playerInitTask;
     private Task<IReadOnlyList<string>>? apiServersTask;
     private CancellationTokenSource? searchCancellation;
@@ -152,12 +182,18 @@ public partial class MainWindow : Window
     private CancellationTokenSource? stationSwitchCancellation;
     private List<YouTubePlaylistTrack>? youtubePlaylistTracks;
     private CancellationTokenSource? youtubePlaylistCancellation;
+    private Task? youtubePlaylistLoadingTask;
+    private TaskCompletionSource<bool>? youtubePlaylistTracksChanged;
     private CancellationTokenSource? youtubeTrackLoadCancellation;
+    private CancellationTokenSource? youtubeManifestPrefetchCancellation;
+    private Task<StreamManifest>? youtubeManifestPrefetchTask;
+    private string? youtubeManifestPrefetchTrackId;
     private CancellationTokenSource? youtubeThumbnailCancellation;
     private string? currentYouTubeThumbnailTrackId;
     private List<int>? youtubePlaylistTrackOrder;
     private int youtubePlaylistTrackIndex = -1;
     private string? currentYouTubeTrackId;
+    private Station? currentYouTubePlaylist;
     private bool isYouTubeShuffleEnabled;
     private bool isAdvancingYouTubePlaylist;
     private RadioPreferences preferences = new();
@@ -166,10 +202,13 @@ public partial class MainWindow : Window
     private bool exiting;
     private bool shutdownCleanupStarted;
     private bool shutdownCleanupCompleted;
+    private bool isCheckingStationHealth;
+    private CancellationTokenSource? stationHealthCheckCancellation;
     private bool stateLoadFailed;
     private bool stateSaveWarningShown;
     private bool isOnlineSearch;
     private bool isYouTubePlaylistView;
+    private bool isShowingFavoriteYouTubePlaylists;
     private bool isCompactMode;
     private bool isSidebarOpen = true;
     private bool isSidebarTemporarilyHidden;
@@ -183,6 +222,13 @@ public partial class MainWindow : Window
     private bool rebuildingStationList;
     private bool hasNextCatalogPage;
     private bool isLoadingCatalogPage;
+    private bool hasNextYouTubePlaylistPage;
+    private bool isLoadingYouTubePlaylistPage;
+    private bool youtubePlaylistDiscoveryFailed;
+    private string selectedYouTubePlaylistGenreId = "all";
+    private int youtubePlaylistDiscoveryVersion;
+    private CancellationTokenSource? youtubePlaylistDiscoveryCancellation;
+    private IAsyncEnumerator<PlaylistSearchResult>? youtubePlaylistSearchEnumerator;
     private int catalogRequestVersion;
     private int catalogOffset;
     private Station? selectedStation;
@@ -197,9 +243,13 @@ public partial class MainWindow : Window
     private bool advertisementBreakFromStream;
     private DateTime sleepTimerEndsAtUtc = DateTime.MinValue;
 
+
     public MainWindow()
     {
         InitializeComponent();
+        defaultStationListItemsPanel = StationList.ItemsPanel;
+        defaultStationListItemTemplate = StationList.ItemTemplate;
+        defaultStationListItemContainerStyle = StationList.ItemContainerStyle;
         sidebarWindow = new SidebarWindow();
         sidebarWindow.SectionSelected += SetSidebarSection;
         sidebarWindow.LocationChanged += (_, _) => SidebarLocationChanged();
@@ -214,9 +264,12 @@ public partial class MainWindow : Window
         };
         sleepTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
         sleepTimer.Tick += SleepTimerTick;
+        stationHealthTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMinutes(5) };
+        stationHealthTimer.Tick += StationHealthTimerTick;
         stateSaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(300) };
         stateSaveTimer.Tick += (_, _) => { stateSaveTimer.Stop(); SaveState(); };
         LoadState();
+        App.ApplyTheme(preferences.Theme);
         UpdateVolumeIcon(VolumeSlider.Value);
         tray = new RadioTrayIcon(this, () => preferences);
         BuildStationList();
@@ -253,21 +306,32 @@ public partial class MainWindow : Window
         {
             sidebarWindow.Owner = this;
             if (isSidebarOpen) sidebarWindow.ShowSidebar();
+            stationHealthTimer.Start();
             _ = AppUpdater.CheckForUpdatesAtStartupAsync();
             var args = Environment.GetCommandLineArgs().Skip(1).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (args.Contains("--minimized")) HideToTray();
+            var resumedPlayback = false;
             if (preferences.ResumeLastStation || args.Contains("--autoplay"))
             {
                 var last = stations.FirstOrDefault(x => string.Equals(x.Url, currentUrl, StringComparison.OrdinalIgnoreCase))
                     ?? youtubePlaylists.FirstOrDefault(x => string.Equals(x.Url, currentUrl, StringComparison.OrdinalIgnoreCase))
                     ?? lastPlayedStation;
-                var resumeTrackId = last != null &&
+                var resumeYouTubePlaylist = last != null &&
                     string.Equals(last.Url, currentUrl, StringComparison.OrdinalIgnoreCase) &&
-                    YouTubePlaylistLink.TryGetPlaylistId(last.Url, out _)
-                        ? currentYouTubeTrackId
-                        : null;
-                if (last != null) await PlayStationAsync(last, resumeTrackId);
+                    YouTubePlaylistLink.TryGetPlaylistId(last.Url, out _);
+                if (last != null)
+                {
+                    resumedPlayback = true;
+                    await PlayStationAsync(
+                        last,
+                        resumeYouTubeTrackId: resumeYouTubePlaylist
+                            ? currentYouTubeTrackId ?? last.YouTubeLastTrackId
+                            : null);
+                }
             }
+
+            if (!resumedPlayback)
+                _ = Dispatcher.InvokeAsync(() => _ = WarmPlayerAsync(), DispatcherPriority.ApplicationIdle);
         };
     }
 
@@ -290,8 +354,8 @@ public partial class MainWindow : Window
         var sidebarVisible = !isCompactMode && !isSidebarTemporarilyHidden && (isSidebarOpen || sidebarWindow.IsVisible);
         sidebarWindow.SetJoinedSide(isSidebarLeftOfMain);
         WindowBackgroundBorder.CornerRadius = !sidebarVisible
-            ? new CornerRadius(17)
-            : isSidebarLeftOfMain ? new CornerRadius(0, 17, 17, 0) : new CornerRadius(17, 0, 0, 17);
+            ? new CornerRadius(16)
+            : isSidebarLeftOfMain ? new CornerRadius(0, 16, 16, 0) : new CornerRadius(16, 0, 0, 16);
         WindowBackgroundBorder.BorderThickness = new Thickness(1);
 
         isPositioningSidebar = true;
@@ -336,6 +400,220 @@ public partial class MainWindow : Window
         return client;
     }
 
+    private static HttpClient CreateStationHealthClient()
+    {
+        var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RadioTray", "1.0"));
+        return client;
+    }
+
+    private static Station CopyStation(Station station) => new()
+    {
+        Name = station.Name,
+        Url = station.Url,
+        Homepage = station.Homepage,
+        Favorite = station.Favorite,
+        Logo = station.Logo,
+        Country = station.Country,
+        CountryCode = station.CountryCode,
+        Tags = station.Tags,
+        Language = station.Language,
+        StationUuid = station.StationUuid,
+        Bitrate = station.Bitrate
+    };
+
+    private Station? FindBlacklistedStation(Station station) => blacklistedStations.FirstOrDefault(blocked =>
+        blocked.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase) ||
+        (!string.IsNullOrWhiteSpace(station.StationUuid) &&
+         station.StationUuid.Equals(blocked.StationUuid, StringComparison.OrdinalIgnoreCase)));
+
+    private bool IsStationBlacklisted(Station station) => blacklistedStationUrls.Contains(station.Url) ||
+        (!string.IsNullOrWhiteSpace(station.StationUuid) && blacklistedStationIds.Contains(station.StationUuid));
+
+    private void AddToStationBlacklist(Station station)
+    {
+        if (string.IsNullOrWhiteSpace(station.Url) ||
+            YouTubePlaylistLink.TryGetPlaylistId(station.Url, out _) ||
+            IsStationBlacklisted(station)) return;
+
+        var blockedStation = CopyStation(station);
+        blacklistedStations.Add(blockedStation);
+        blacklistedStationUrls.Add(blockedStation.Url);
+        if (!string.IsNullOrWhiteSpace(blockedStation.StationUuid))
+            blacklistedStationIds.Add(blockedStation.StationUuid);
+    }
+
+    private void RemoveFromStationBlacklist(Station station)
+    {
+        if (!blacklistedStations.Remove(station)) return;
+
+        blacklistedStationUrls.Remove(station.Url);
+        if (!string.IsNullOrWhiteSpace(station.StationUuid))
+            blacklistedStationIds.Remove(station.StationUuid);
+    }
+
+    private async void StationHealthTimerTick(object? sender, EventArgs e)
+    {
+        if (isCheckingStationHealth || shutdownCleanupStarted || stations.Count == 0) return;
+
+        isCheckingStationHealth = true;
+        stationHealthCheckCancellation = new CancellationTokenSource();
+        var token = stationHealthCheckCancellation.Token;
+        try
+        {
+            var snapshot = stations.Where(station => !IsCurrentlyPlaying(station)).ToArray();
+            if (snapshot.Length == 0) return;
+            using var concurrencyLimit = new SemaphoreSlim(4);
+            var checks = await Task.WhenAll(snapshot.Select(async station =>
+            {
+                await concurrencyLimit.WaitAsync(token);
+                try
+                {
+                    return (Station: station, IsAvailable: await IsStationAvailableAsync(station.Url, token));
+                }
+                finally
+                {
+                    concurrencyLimit.Release();
+                }
+            }));
+
+            token.ThrowIfCancellationRequested();
+            var hasAvailableStation = checks.Any(check => check.IsAvailable || IsCurrentlyPlaying(check.Station));
+            if (!hasAvailableStation && !await IsRadioBrowserReachableAsync(token))
+            {
+                System.Diagnostics.Debug.WriteLine("Проверка радиостанций пропущена: нет подтверждения интернет-соединения.");
+                return;
+            }
+
+            var stationsByUrl = new Dictionary<string, Station>(StringComparer.OrdinalIgnoreCase);
+            foreach (var savedStation in stations)
+                stationsByUrl.TryAdd(savedStation.Url, savedStation);
+
+            var blacklistChanged = false;
+            foreach (var check in checks)
+            {
+                if (!stationsByUrl.TryGetValue(check.Station.Url, out var station) || IsStationBlacklisted(station)) continue;
+
+                if (check.IsAvailable || IsCurrentlyPlaying(station))
+                {
+                    stationHealthFailures.Remove(station.Url);
+                    continue;
+                }
+
+                stationHealthFailures.TryGetValue(station.Url, out var previousFailures);
+                var failures = previousFailures + 1;
+                stationHealthFailures[station.Url] = failures;
+                if (failures < 2) continue;
+
+                AddToStationBlacklist(station);
+                stations.Remove(station);
+                stationHealthFailures.Remove(station.Url);
+                if (string.Equals(currentUrl, station.Url, StringComparison.OrdinalIgnoreCase))
+                    StopUnavailableStation();
+                blacklistChanged = true;
+                System.Diagnostics.Debug.WriteLine($"Станция добавлена в чёрный список после {failures} неудачных проверок: {station.Name} ({station.Url})");
+            }
+
+            if (blacklistChanged)
+            {
+                onlineStations.RemoveAll(IsStationBlacklisted);
+                SaveState();
+                BuildStationList();
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось проверить доступность радиостанций: {ex}");
+        }
+        finally
+        {
+            stationHealthCheckCancellation.Dispose();
+            stationHealthCheckCancellation = null;
+            isCheckingStationHealth = false;
+        }
+    }
+
+    private bool IsCurrentlyPlaying(Station station) =>
+        player?.IsPlaying == true && string.Equals(currentUrl, station.Url, StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<bool> IsStationAvailableAsync(string stationUrl, CancellationToken token)
+    {
+        if (!Uri.TryCreate(stationUrl, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return false;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            using var response = await StationHealthHttp.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (!response.IsSuccessStatusCode) return false;
+
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            var firstByte = new byte[1];
+            return await stream.ReadAsync(firstByte.AsMemory(0, 1), timeout.Token) > 0;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (HttpRequestException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> IsRadioBrowserReachableAsync(CancellationToken token)
+    {
+        var servers = await GetApiServersAsync(token);
+        foreach (var host in servers.Take(3))
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            try
+            {
+                using var response = await DirectoryHttp.GetAsync(
+                    $"https://{host}/json/stats", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                if (response.IsSuccessStatusCode) return true;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Проверка соединения через {host} не удалась: {ex.Message}");
+            }
+        }
+
+        return false;
+    }
+
+    private void StopUnavailableStation()
+    {
+        stationSwitchCancellation?.Cancel();
+        metadataTimer.Stop();
+        icyCancellation?.Cancel();
+        player?.Stop();
+        DisposeCurrentMedia();
+        currentUrl = null;
+        currentYouTubeTrackId = null;
+        currentStationName = null;
+        lastPlayedStation = null;
+        lastTrackMetadata = null;
+        lastTrackMetadataFromPrimarySource = false;
+        NowPlaying.Text = "Выберите станцию";
+        CurrentTrackText.Text = "Название песни появится здесь";
+        PlaybackStatus.Text = "ГОТОВО К ВОСПРОИЗВЕДЕНИЮ";
+        PlayButton.Content = "▶   Слушать";
+    }
+
     private static void AddYouTubePlaylistIfMissing(List<Station> playlists, HashSet<string> knownPlaylistUrls, Station playlist)
     {
         if (!YouTubePlaylistLink.TryGetPlaylistId(playlist.Url, out _) ||
@@ -348,6 +626,7 @@ public partial class MainWindow : Window
     private void LoadState()
     {
         var migratedYouTubePlaylists = false;
+        var removedBlacklistedStations = false;
         var knownPlaylistUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -355,6 +634,9 @@ public partial class MainWindow : Window
             {
                 using var stateFile = File.OpenRead(dataPath);
                 var state = JsonSerializer.Deserialize<SavedState>(stateFile);
+                if (state?.BlacklistedStations != null)
+                    foreach (var station in state.BlacklistedStations)
+                        AddToStationBlacklist(station);
                 if (state?.Stations != null)
                 {
                     foreach (var station in state.Stations)
@@ -366,7 +648,8 @@ public partial class MainWindow : Window
                         }
                         else
                         {
-                            stations.Add(station);
+                            if (IsStationBlacklisted(station)) removedBlacklistedStations = true;
+                            else stations.Add(station);
                         }
                     }
                 }
@@ -398,10 +681,10 @@ public partial class MainWindow : Window
         {
             stateLoadFailed = true;
             System.Diagnostics.Debug.WriteLine($"Не удалось загрузить сохранённое состояние из '{dataPath}': {ex}");
-            MessageBox.Show($"Не удалось загрузить сохранённые станции и настройки. Файл оставлен без изменений:\n{dataPath}\n\nОшибка: {ex.Message}\n\nИзменения не будут сохранены, чтобы не перезаписать данные.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+            AddPlaylistResultWindow.ShowMessage(this, "Не удалось загрузить данные", $"Сохранённые станции и настройки не изменены:\n{dataPath}\n\nОшибка: {ex.Message}\n\nИзменения не будут сохранены, чтобы не перезаписать данные.");
         }
 
-        var stateChanged = migratedYouTubePlaylists;
+        var stateChanged = migratedYouTubePlaylists || removedBlacklistedStations;
         if (stationCatalogVersion < CurrentStationCatalogVersion)
         {
             for (var index = stations.Count - 1; index >= 0; index--)
@@ -411,7 +694,7 @@ public partial class MainWindow : Window
             stateChanged = true;
         }
 
-        foreach (var station in stations.Concat(youtubePlaylists))
+        foreach (var station in stations)
         {
             if (!station.Favorite) continue;
             station.Favorite = false;
@@ -420,6 +703,19 @@ public partial class MainWindow : Window
         if (lastPlayedStation?.Favorite == true)
         {
             lastPlayedStation.Favorite = false;
+            stateChanged = true;
+        }
+        if (lastPlayedStation != null && IsStationBlacklisted(lastPlayedStation))
+        {
+            lastPlayedStation = null;
+            currentUrl = null;
+            currentYouTubeTrackId = null;
+            stateChanged = true;
+        }
+        else if (currentUrl != null && blacklistedStationUrls.Contains(currentUrl))
+        {
+            currentUrl = null;
+            currentYouTubeTrackId = null;
             stateChanged = true;
         }
         if (stateChanged) SaveState();
@@ -434,7 +730,7 @@ public partial class MainWindow : Window
             Directory.CreateDirectory(Path.GetDirectoryName(dataPath)!);
             var state = new SavedState
             {
-                Stations = stations.ToList(), YouTubePlaylists = youtubePlaylists.ToList(), CurrentUrl = currentUrl, CurrentYouTubeTrackId = currentYouTubeTrackId, Volume = (int)VolumeSlider.Value,
+                Stations = stations.ToList(), YouTubePlaylists = youtubePlaylists.ToList(), BlacklistedStations = blacklistedStations.ToList(), CurrentUrl = currentUrl, CurrentYouTubeTrackId = currentYouTubeTrackId, Volume = (int)VolumeSlider.Value,
                 Preferences = preferences, LastStation = lastPlayedStation, StationCatalogVersion = stationCatalogVersion,
                 SidebarOnLeft = isSidebarLeftOfMain,
                 MainWindowLeft = hasWindowPosition ? Left : savedMainWindowLeft,
@@ -448,7 +744,7 @@ public partial class MainWindow : Window
             System.Diagnostics.Debug.WriteLine($"Не удалось сохранить состояние в '{dataPath}': {ex}");
             if (stateSaveWarningShown) return;
             stateSaveWarningShown = true;
-            MessageBox.Show($"Не удалось сохранить станции и настройки в файл:\n{dataPath}\n\nОшибка: {ex.Message}", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning);
+            AddPlaylistResultWindow.ShowMessage(this, "Не удалось сохранить данные", $"Станции и настройки не сохранены в файл:\n{dataPath}\n\nОшибка: {ex.Message}");
         }
     }
 
@@ -471,11 +767,15 @@ public partial class MainWindow : Window
                 online.IsInLibrary = saved != null;
                 online.Favorite = saved?.Favorite ?? false;
             }
-            source = onlineStations;
+            source = onlineStations.Where(online => !IsStationBlacklisted(online));
         }
         else if (isYouTubePlaylistView)
         {
-            source = youtubePlaylists;
+            source = isShowingFavoriteYouTubePlaylists
+                ? youtubePlaylists.Where(playlist => playlist.Favorite)
+                : selectedYouTubePlaylistGenreId == "all"
+                    ? youtubePlaylists
+                    : youtubePlaylists.Where(playlist => playlist.PlaylistGenre == selectedYouTubePlaylistGenreId);
         }
         else
         {
@@ -500,16 +800,36 @@ public partial class MainWindow : Window
         StationList.SelectedItem = selectedStation;
         rebuildingStationList = false;
 
+        var favoritePlaylistCount = isYouTubePlaylistView
+            ? youtubePlaylists.Count(playlist => playlist.Favorite)
+            : 0;
+        if (isYouTubePlaylistView)
+            UpdateYouTubePlaylistGenreButtons(favoritePlaylistCount);
         StationCount.Text = isOnlineSearch ? $"{visible.Count} найдено" : isYouTubePlaylistView ? $"{visible.Count} плейлистов" : StationCountLabel(visible.Count);
         CatalogStatus.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         StationList.Visibility = visible.Count == 0 ? Visibility.Hidden : Visibility.Visible;
-        CatalogFooterText.Text = isLoadingCatalogPage ? "Загружаю станции…" : hasNextCatalogPage ? "Прокрутите вниз, чтобы загрузить ещё" : "Все найденные станции загружены";
+        CatalogFooterText.Text = isYouTubePlaylistView && isShowingFavoriteYouTubePlaylists
+            ? $"Выбрано плейлистов: {favoritePlaylistCount}"
+            : isLoadingYouTubePlaylistPage
+            ? "Ищу YouTube-плейлисты…"
+            : isYouTubePlaylistView && youtubePlaylistDiscoveryFailed
+                ? "Не удалось загрузить плейлисты. Нажмите, чтобы повторить"
+                : isYouTubePlaylistView
+                    ? hasNextYouTubePlaylistPage ? "Прокрутите вниз, чтобы загрузить ещё плейлисты" : "Новых плейлистов больше нет"
+                    : isLoadingCatalogPage ? "Загружаю станции…" : hasNextCatalogPage ? "Прокрутите вниз, чтобы загрузить ещё" : "Все найденные станции загружены";
+        CatalogFooterText.Cursor = isYouTubePlaylistView && !isShowingFavoriteYouTubePlaylists && youtubePlaylistDiscoveryFailed
+            ? System.Windows.Input.Cursors.Hand
+            : System.Windows.Input.Cursors.Arrow;
         if (visible.Count == 0)
         {
             CatalogStatus.Text = isOnlineSearch
                 ? "Введите название или выберите жанр"
                 : isYouTubePlaylistView
-                    ? "Добавьте YouTube-плейлист через каталог"
+                    ? isShowingFavoriteYouTubePlaylists
+                        ? favoritePlaylistCount == 0
+                            ? "Вы ещё не отметили плейлисты. Нажмите звезду на карточке."
+                            : "Ничего не найдено по этому поисковому запросу."
+                        : isLoadingYouTubePlaylistPage ? "Ищу плейлисты этого жанра…" : youtubePlaylistDiscoveryFailed ? "Проверьте подключение к интернету и повторите загрузку." : "Пока нет плейлистов. Выберите другой жанр или добавьте свой через каталог."
                     : "Откройте каталог и дважды нажмите на станцию, чтобы добавить её";
         }
         if (oldScrollOffset is double offset)
@@ -550,9 +870,222 @@ public partial class MainWindow : Window
 
     private void StationListScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (!isOnlineSearch || isLoadingCatalogPage || !hasNextCatalogPage) return;
-        if (e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 80 || e.ExtentHeight <= e.ViewportHeight)
-            _ = LoadMoreCatalogAsync();
+        if (isOnlineSearch)
+        {
+            if (!isLoadingCatalogPage && hasNextCatalogPage &&
+                (e.ExtentHeight <= e.ViewportHeight || e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 80))
+                _ = LoadMoreCatalogAsync();
+            return;
+        }
+
+        if (isYouTubePlaylistView && !isShowingFavoriteYouTubePlaylists && !isLoadingYouTubePlaylistPage && hasNextYouTubePlaylistPage &&
+            e.ExtentHeight > e.ViewportHeight && e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 80)
+            _ = LoadMoreYouTubePlaylistsAsync();
+    }
+
+    private void StationListPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Delta >= 0 || !isYouTubePlaylistView || isShowingFavoriteYouTubePlaylists || isLoadingYouTubePlaylistPage || !hasNextYouTubePlaylistPage) return;
+        var scrollViewer = FindVisualChild<ScrollViewer>(StationList);
+        if (scrollViewer == null || scrollViewer.VerticalOffset + scrollViewer.ViewportHeight < scrollViewer.ExtentHeight - 80) return;
+        _ = LoadMoreYouTubePlaylistsAsync();
+    }
+
+    private async Task LoadMoreYouTubePlaylistsAsync(int? pageSize = null)
+    {
+        if (!isYouTubePlaylistView || isShowingFavoriteYouTubePlaylists || isLoadingYouTubePlaylistPage || !hasNextYouTubePlaylistPage) return;
+
+        var requestVersion = youtubePlaylistDiscoveryVersion;
+        var genreId = selectedYouTubePlaylistGenreId;
+        isLoadingYouTubePlaylistPage = true;
+        youtubePlaylistDiscoveryFailed = false;
+        BuildStationList(preserveScroll: true);
+        var addedCount = 0;
+        var requestedCount = Math.Max(1, pageSize ?? YouTubePlaylistPageSize);
+        IAsyncEnumerator<PlaylistSearchResult>? enumerator = null;
+        CancellationTokenSource? cancellation = null;
+        var searchWasReset = false;
+        try
+        {
+            EnsureYouTubePlaylistSearch();
+            enumerator = youtubePlaylistSearchEnumerator;
+            cancellation = youtubePlaylistDiscoveryCancellation;
+            var knownPlaylistIds = GetKnownYouTubePlaylistIds();
+
+            while (addedCount < requestedCount)
+            {
+                if (requestVersion != youtubePlaylistDiscoveryVersion) return;
+                if (enumerator == null || !await enumerator.MoveNextAsync())
+                {
+                    if (requestVersion == youtubePlaylistDiscoveryVersion) hasNextYouTubePlaylistPage = false;
+                    await ResetYouTubePlaylistSearchAsync(enumerator, cancellation);
+                    searchWasReset = true;
+                    break;
+                }
+                if (requestVersion != youtubePlaylistDiscoveryVersion) return;
+
+                var result = enumerator.Current;
+                var playlistId = result.Id.Value;
+                if (string.IsNullOrWhiteSpace(playlistId) || !knownPlaylistIds.Add(playlistId)) continue;
+
+                youtubePlaylists.Add(new Station
+                {
+                    Name = string.IsNullOrWhiteSpace(result.Title) ? $"YouTube-плейлист {playlistId}" : result.Title,
+                    Url = $"https://www.youtube.com/playlist?list={Uri.EscapeDataString(playlistId)}",
+                    Logo = SelectThumbnailUrl(result.Thumbnails, 96),
+                    PlaylistGenre = genreId
+                });
+                addedCount++;
+            }
+
+            if (addedCount > 0) SaveState();
+        }
+        catch (OperationCanceledException)
+        {
+            if (requestVersion == youtubePlaylistDiscoveryVersion && shutdownCleanupStarted)
+                hasNextYouTubePlaylistPage = false;
+            await ResetYouTubePlaylistSearchAsync(enumerator, cancellation);
+            searchWasReset = true;
+        }
+        catch (Exception ex)
+        {
+            if (requestVersion == youtubePlaylistDiscoveryVersion)
+            {
+                youtubePlaylistDiscoveryFailed = true;
+                hasNextYouTubePlaylistPage = false;
+                System.Diagnostics.Debug.WriteLine($"Не удалось найти YouTube-плейлисты: {ex}");
+            }
+            await ResetYouTubePlaylistSearchAsync(enumerator, cancellation);
+            searchWasReset = true;
+        }
+        finally
+        {
+            if (requestVersion != youtubePlaylistDiscoveryVersion && !searchWasReset)
+                await ResetYouTubePlaylistSearchAsync(enumerator, cancellation);
+            if (requestVersion == youtubePlaylistDiscoveryVersion)
+            {
+                isLoadingYouTubePlaylistPage = false;
+                if (isYouTubePlaylistView) BuildStationList(preserveScroll: true);
+            }
+        }
+    }
+
+    private void EnsureYouTubePlaylistSearch()
+    {
+        if (youtubePlaylistSearchEnumerator != null) return;
+        youtubePlaylistDiscoveryCancellation?.Dispose();
+        youtubePlaylistDiscoveryCancellation = new CancellationTokenSource();
+        var searchQuery = YouTubePlaylistGenres.First(genre => genre.Id == selectedYouTubePlaylistGenreId).SearchQuery;
+        youtubePlaylistSearchEnumerator = YouTube.Search
+            .GetPlaylistsAsync(searchQuery)
+            .GetAsyncEnumerator(youtubePlaylistDiscoveryCancellation.Token);
+        hasNextYouTubePlaylistPage = true;
+    }
+
+    private HashSet<string> GetKnownYouTubePlaylistIds()
+    {
+        if (knownYouTubePlaylistIds != null) return knownYouTubePlaylistIds;
+
+        var playlistIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var playlist in youtubePlaylists)
+            if (YouTubePlaylistLink.TryGetPlaylistId(playlist.Url, out var playlistId))
+                playlistIds.Add(playlistId);
+
+        knownYouTubePlaylistIds = playlistIds;
+        return playlistIds;
+    }
+
+    private async Task ResetYouTubePlaylistSearchAsync(
+        IAsyncEnumerator<PlaylistSearchResult>? enumerator,
+        CancellationTokenSource? cancellation)
+    {
+        if (ReferenceEquals(youtubePlaylistSearchEnumerator, enumerator))
+            youtubePlaylistSearchEnumerator = null;
+        if (ReferenceEquals(youtubePlaylistDiscoveryCancellation, cancellation))
+            youtubePlaylistDiscoveryCancellation = null;
+        cancellation?.Cancel();
+        cancellation?.Dispose();
+        if (enumerator != null) await enumerator.DisposeAsync();
+    }
+
+    private void YouTubePlaylistGenreClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string filterId }) return;
+        if (filterId == "favorites")
+        {
+            isShowingFavoriteYouTubePlaylists = !isShowingFavoriteYouTubePlaylists;
+            selectedStation = null;
+            StationList.SelectedItem = null;
+            BuildStationList();
+            FindVisualChild<ScrollViewer>(StationList)?.ScrollToTop();
+            return;
+        }
+
+        if (filterId == selectedYouTubePlaylistGenreId && !isShowingFavoriteYouTubePlaylists) return;
+        var genreId = filterId;
+        isShowingFavoriteYouTubePlaylists = false;
+
+        var wasLoading = isLoadingYouTubePlaylistPage;
+        var previousEnumerator = youtubePlaylistSearchEnumerator;
+        var previousCancellation = youtubePlaylistDiscoveryCancellation;
+        selectedYouTubePlaylistGenreId = genreId;
+        youtubePlaylistDiscoveryVersion++;
+        previousCancellation?.Cancel();
+        youtubePlaylistSearchEnumerator = null;
+        youtubePlaylistDiscoveryCancellation = null;
+        isLoadingYouTubePlaylistPage = false;
+        youtubePlaylistDiscoveryFailed = false;
+        hasNextYouTubePlaylistPage = true;
+        selectedStation = null;
+        StationList.SelectedItem = null;
+        BuildStationList();
+        FindVisualChild<ScrollViewer>(StationList)?.ScrollToTop();
+        if (!wasLoading)
+            _ = ResetYouTubePlaylistSearchAsync(previousEnumerator, previousCancellation);
+
+        var genrePlaylistCount = genreId == "all"
+            ? youtubePlaylists.Count
+            : youtubePlaylists.Count(playlist => playlist.PlaylistGenre == genreId);
+        var countToFill = Math.Max(0, YouTubePlaylistPageSize - genrePlaylistCount);
+        if (countToFill > 0)
+            _ = LoadMoreYouTubePlaylistsAsync(countToFill);
+    }
+
+    private void YouTubePlaylistGenreWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is not ScrollViewer scrollViewer) return;
+        scrollViewer.ScrollToHorizontalOffset(scrollViewer.HorizontalOffset - Math.Sign(e.Delta) * 80);
+        e.Handled = true;
+    }
+
+    private void UpdateYouTubePlaylistGenreButtons(int? favoriteCount = null)
+    {
+        YouTubeFavoritesButton.Content = $"★ Выбрано: {favoriteCount ?? youtubePlaylists.Count(playlist => playlist.Favorite)}";
+        foreach (var button in YouTubePlaylistGenreButtons.Children.OfType<Button>())
+        {
+            var isFavoritesButton = string.Equals(button.Tag as string, "favorites", StringComparison.Ordinal);
+            var isSelected = isFavoritesButton
+                ? isShowingFavoriteYouTubePlaylists
+                : !isShowingFavoriteYouTubePlaylists && string.Equals(button.Tag as string, selectedYouTubePlaylistGenreId, StringComparison.Ordinal);
+            button.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, isSelected ? "NavigationSelected" : "Raised");
+            button.SetResourceReference(System.Windows.Controls.Control.BorderBrushProperty, isSelected ? "Accent" : "Border");
+            button.BorderThickness = new Thickness(1);
+            button.SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, isSelected ? "Accent" : "Muted");
+        }
+    }
+
+    private void CatalogFooterClick(object sender, MouseButtonEventArgs e)
+    {
+        if (!isYouTubePlaylistView || isShowingFavoriteYouTubePlaylists || !youtubePlaylistDiscoveryFailed) return;
+        youtubePlaylistDiscoveryFailed = false;
+        hasNextYouTubePlaylistPage = true;
+        var genrePlaylistCount = selectedYouTubePlaylistGenreId == "all"
+            ? youtubePlaylists.Count
+            : youtubePlaylists.Count(playlist => playlist.PlaylistGenre == selectedYouTubePlaylistGenreId);
+        var countToFill = genrePlaylistCount < YouTubePlaylistPageSize
+            ? YouTubePlaylistPageSize - genrePlaylistCount
+            : YouTubePlaylistPageSize;
+        _ = LoadMoreYouTubePlaylistsAsync(countToFill);
     }
 
     private async Task LoadMoreCatalogAsync()
@@ -590,6 +1123,7 @@ public partial class MainWindow : Window
     private void FavoriteStationClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: Station station }) return;
+        if (IsStationBlacklisted(station)) return;
         var saved = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
         if (saved == null)
         {
@@ -602,6 +1136,18 @@ public partial class MainWindow : Window
         SaveState(); BuildStationList();
     }
 
+    private void YouTubePlaylistSaveClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: Station playlist }) return;
+        var savedPlaylist = youtubePlaylists.FirstOrDefault(item =>
+            item.Url.Equals(playlist.Url, StringComparison.OrdinalIgnoreCase));
+        if (savedPlaylist == null) return;
+
+        savedPlaylist.Favorite = !savedPlaylist.Favorite;
+        SaveState();
+        BuildStationList(preserveScroll: true);
+    }
+
     private void RemoveStationClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: Station station }) return;
@@ -609,15 +1155,20 @@ public partial class MainWindow : Window
         var saved = collection.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
         if (saved == null) return;
         collection.Remove(saved);
+        if (isYouTubePlaylistView && YouTubePlaylistLink.TryGetPlaylistId(saved.Url, out var playlistId))
+            knownYouTubePlaylistIds?.Remove(playlistId);
         if (currentUrl == saved.Url)
         {
             stationSwitchCancellation?.Cancel(); metadataTimer.Stop(); icyCancellation?.Cancel(); player?.Stop();
+            CancelYouTubeManifestPrefetch();
             youtubePlaylistCancellation?.Cancel();
             youtubePlaylistCancellation?.Dispose();
             youtubePlaylistCancellation = null;
             youtubePlaylistTracks = null;
             youtubePlaylistTrackOrder = null;
             youtubePlaylistTrackIndex = -1;
+            currentYouTubePlaylist = null;
+            isYouTubeShuffleEnabled = false;
             UpdateYouTubeShuffleButton();
             UpdateYouTubeTrackTime();
             CancelYouTubeThumbnailLoad();
@@ -673,6 +1224,21 @@ public partial class MainWindow : Window
         catch { playerInitTask = null; throw; }
     }
 
+    private async Task WarmPlayerAsync()
+    {
+        try
+        {
+            await EnsurePlayerAsync();
+        }
+        catch (OperationCanceledException) when (shutdownCleanupStarted)
+        {
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось заранее подготовить проигрыватель: {ex}");
+        }
+    }
+
     private void DisposeCurrentMedia()
     {
         if (currentMedia != null)
@@ -682,10 +1248,6 @@ public partial class MainWindow : Window
             currentMedia = null;
         }
 
-        if (temporaryYouTubeAudioPath == null) return;
-        try { File.Delete(temporaryYouTubeAudioPath); }
-        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
-        temporaryYouTubeAudioPath = null;
     }
 
     private void UpdateYouTubeTrackTime()
@@ -716,9 +1278,285 @@ public partial class MainWindow : Window
         await foreach (var video in YouTube.Playlists.GetVideosAsync(url).WithCancellation(cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            tracks.Add(new YouTubePlaylistTrack(video.Id.Value, video.Title, video.Thumbnails.LastOrDefault()?.Url ?? string.Empty));
+            tracks.Add(new YouTubePlaylistTrack(video.Id.Value, video.Title, SelectThumbnailUrl(video.Thumbnails, 96) ?? string.Empty));
         }
         return tracks;
+    }
+
+    private async Task LoadYouTubePlaylistTracksProgressivelyAsync(
+        string url,
+        List<YouTubePlaylistTrack> tracks,
+        List<int> trackOrder,
+        TaskCompletionSource<bool> firstTrackLoaded,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var video in YouTube.Playlists.GetVideosAsync(url).WithCancellation(cancellationToken))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(tracks, youtubePlaylistTracks) || !ReferenceEquals(trackOrder, youtubePlaylistTrackOrder))
+                    throw new OperationCanceledException(cancellationToken);
+
+                var track = new YouTubePlaylistTrack(video.Id.Value, video.Title, SelectThumbnailUrl(video.Thumbnails, 96) ?? string.Empty);
+                var trackIndex = tracks.Count;
+                tracks.Add(track);
+                if (trackIndex == 0)
+                    StartYouTubeManifestPrefetch(track.Id);
+                var playedCount = Math.Clamp(youtubePlaylistTrackIndex + 1, 0, trackOrder.Count);
+                if (isYouTubeShuffleEnabled)
+                {
+                    trackOrder.Add(trackIndex);
+                    var randomIndex = Random.Shared.Next(playedCount, trackOrder.Count);
+                    var displacedTrackIndex = trackOrder[randomIndex];
+                    trackOrder[randomIndex] = trackOrder[^1];
+                    trackOrder[^1] = displacedTrackIndex;
+                }
+                else
+                    trackOrder.Add(trackIndex);
+
+                firstTrackLoaded.TrySetResult(true);
+                SignalYouTubePlaylistTracksChanged(tracks);
+                PrefetchNextYouTubePlaylistManifest();
+            }
+
+            if (tracks.Count == 0)
+                firstTrackLoaded.TrySetException(new InvalidOperationException("В плейлисте нет доступных видео."));
+        }
+        catch (OperationCanceledException)
+        {
+            firstTrackLoaded.TrySetCanceled(cancellationToken);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            firstTrackLoaded.TrySetException(ex);
+            System.Diagnostics.Debug.WriteLine($"Не удалось загрузить YouTube-плейлист: {ex}");
+        }
+        finally
+        {
+            SignalYouTubePlaylistTracksChanged(tracks);
+        }
+    }
+
+    private void SignalYouTubePlaylistTracksChanged(List<YouTubePlaylistTrack> tracks)
+    {
+        if (!ReferenceEquals(tracks, youtubePlaylistTracks)) return;
+
+        var previousSignal = youtubePlaylistTracksChanged;
+        youtubePlaylistTracksChanged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        previousSignal?.TrySetResult(true);
+    }
+
+    private void YouTubePlaylistThumbnailLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Image image && image.IsVisible)
+            _ = LoadPlaylistThumbnailForImageAsync(image);
+    }
+
+    private void YouTubePlaylistThumbnailDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Image image || !image.IsLoaded || !isYouTubePlaylistView)
+            return;
+
+        image.Visibility = Visibility.Visible;
+        if (image.IsVisible)
+            _ = LoadPlaylistThumbnailForImageAsync(image);
+    }
+
+    private async Task LoadPlaylistThumbnailForImageAsync(System.Windows.Controls.Image image)
+    {
+        if (image.DataContext is not Station playlist ||
+            !YouTubePlaylistLink.TryGetPlaylistId(playlist.Url, out _))
+            return;
+
+        var playlistUrl = playlist.Url;
+        if (image.Tag as string == playlistUrl && image.Source != null) return;
+        image.Tag = playlistUrl;
+        image.Source = null;
+        image.Visibility = Visibility.Visible;
+
+        if (youtubePlaylistThumbnailCache.TryGetValue(playlistUrl, out var cachedThumbnail))
+        {
+            image.Source = cachedThumbnail;
+            return;
+        }
+
+        if (!youtubePlaylistThumbnailTasks.TryGetValue(playlistUrl, out var thumbnailTask))
+        {
+            thumbnailTask = LoadYouTubePlaylistThumbnailWithRetryAsync(playlist, thumbnail =>
+                ShowYouTubePlaylistThumbnail(image, playlist, playlistUrl, thumbnail));
+            youtubePlaylistThumbnailTasks.Add(playlistUrl, thumbnailTask);
+        }
+
+        var thumbnail = await thumbnailTask;
+        if (thumbnail == null)
+        {
+            if (youtubePlaylistThumbnailTasks.TryGetValue(playlistUrl, out var cachedTask) && ReferenceEquals(cachedTask, thumbnailTask))
+                youtubePlaylistThumbnailTasks.Remove(playlistUrl);
+            return;
+        }
+
+        if (!youtubePlaylistThumbnailCache.ContainsKey(playlistUrl))
+        {
+            youtubePlaylistThumbnailCache.Add(playlistUrl, thumbnail);
+            youtubePlaylistThumbnailCacheOrder.Enqueue(playlistUrl);
+            while (youtubePlaylistThumbnailCache.Count > YouTubePlaylistThumbnailCacheLimit)
+                youtubePlaylistThumbnailCache.Remove(youtubePlaylistThumbnailCacheOrder.Dequeue());
+        }
+        if (youtubePlaylistThumbnailTasks.TryGetValue(playlistUrl, out var completedTask) && ReferenceEquals(completedTask, thumbnailTask))
+            youtubePlaylistThumbnailTasks.Remove(playlistUrl);
+
+        if (!image.IsLoaded || image.Tag as string != playlistUrl || !ReferenceEquals(image.DataContext, playlist))
+            return;
+
+        image.Source = thumbnail;
+        image.Visibility = Visibility.Visible;
+    }
+
+    private static async Task<BitmapSource?> LoadYouTubePlaylistThumbnailWithRetryAsync(
+        Station playlist,
+        Action<BitmapSource>? previewLoaded)
+    {
+        var thumbnail = await LoadYouTubePlaylistThumbnailAsync(playlist, previewLoaded);
+        if (thumbnail != null) return thumbnail;
+
+        await Task.Delay(TimeSpan.FromMilliseconds(500));
+        return await LoadYouTubePlaylistThumbnailAsync(playlist, previewLoaded);
+    }
+
+    private void ShowYouTubePlaylistThumbnail(
+        System.Windows.Controls.Image image,
+        Station playlist,
+        string playlistUrl,
+        BitmapSource thumbnail)
+    {
+        _ = Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!image.IsLoaded || image.Tag as string != playlistUrl || !ReferenceEquals(image.DataContext, playlist))
+                return;
+
+            image.Source = thumbnail;
+            image.Visibility = Visibility.Visible;
+        }));
+    }
+
+    private static async Task<BitmapSource?> LoadYouTubePlaylistThumbnailAsync(
+        Station playlist,
+        Action<BitmapSource>? previewLoaded = null)
+    {
+        if (!string.IsNullOrWhiteSpace(playlist.Logo))
+        {
+            using var previewTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                var preview = await LoadPlaylistVideoThumbnailAsync(playlist.Logo, previewTimeout.Token);
+                if (preview != null)
+                {
+                    previewLoaded?.Invoke(preview);
+                    return preview;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        using var queueTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var acquiredLoadSlot = false;
+        try
+        {
+            await YouTubePlaylistThumbnailLoadLimit.WaitAsync(queueTimeout.Token);
+            acquiredLoadSlot = true;
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            var videosSeen = 0;
+            await foreach (var video in YouTube.Playlists.GetVideosAsync(playlist.Url).WithCancellation(cancellation.Token))
+            {
+                var thumbnailUrl = SelectThumbnailUrl(video.Thumbnails, 96);
+                if (!string.IsNullOrWhiteSpace(thumbnailUrl))
+                {
+                    var thumbnail = await LoadPlaylistVideoThumbnailAsync(thumbnailUrl, cancellation.Token);
+                    if (thumbnail != null)
+                    {
+                        previewLoaded?.Invoke(thumbnail);
+                        return thumbnail;
+                    }
+                }
+                if (++videosSeen >= 20) break;
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось загрузить обложку YouTube-плейлиста '{playlist.Url}': {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            if (acquiredLoadSlot) YouTubePlaylistThumbnailLoadLimit.Release();
+        }
+    }
+
+    private static async Task<BitmapImage?> LoadPlaylistVideoThumbnailAsync(string thumbnailUrl, CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(thumbnailUrl, UriKind.Absolute, out var thumbnailUri) || thumbnailUri.Scheme != Uri.UriSchemeHttps)
+            return null;
+
+        if (YouTubeThumbnailCache.TryGetValue(thumbnailUrl, out var cachedImage))
+            return cachedImage;
+
+        try
+        {
+            var imageBytes = await MetadataHttp.GetByteArrayAsync(thumbnailUri, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            using var imageStream = new MemoryStream(imageBytes);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.DecodePixelWidth = 96;
+            image.StreamSource = imageStream;
+            image.EndInit();
+            image.Freeze();
+
+            YouTubeThumbnailCache.TryAdd(thumbnailUrl, image);
+            TrimYouTubeThumbnailCache();
+            return YouTubeThumbnailCache.TryGetValue(thumbnailUrl, out cachedImage) ? cachedImage : image;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось загрузить миниатюру видео YouTube: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static void TrimYouTubeThumbnailCache()
+    {
+        var excessCount = YouTubeThumbnailCache.Count - YouTubeThumbnailCacheLimit;
+        if (excessCount <= 0) return;
+
+        foreach (var thumbnailUrl in YouTubeThumbnailCache.Keys)
+        {
+            if (excessCount-- <= 0) break;
+            YouTubeThumbnailCache.TryRemove(thumbnailUrl, out _);
+        }
+    }
+
+    private static string? SelectThumbnailUrl(IEnumerable<Thumbnail> thumbnails, int minimumWidth)
+    {
+        var available = thumbnails.ToArray();
+        return available
+            .Where(thumbnail => thumbnail.Resolution.Width >= minimumWidth)
+            .MinBy(thumbnail => thumbnail.Resolution.Width)?.Url
+            ?? available.MaxBy(thumbnail => thumbnail.Resolution.Width)?.Url;
     }
 
     private void StartYouTubeThumbnailLoad(YouTubePlaylistTrack track)
@@ -737,15 +1575,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            var imageBytes = await MetadataHttp.GetByteArrayAsync(thumbnailUri, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            using var imageStream = new MemoryStream(imageBytes);
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.StreamSource = imageStream;
-            image.EndInit();
-            image.Freeze();
+            var image = await LoadPlaylistVideoThumbnailAsync(thumbnailUri.ToString(), cancellationToken);
+            if (image == null) return;
 
             await Dispatcher.InvokeAsync(() =>
             {
@@ -778,6 +1609,57 @@ public partial class MainWindow : Window
         PlayerStationGlyph.Visibility = Visibility.Visible;
     }
 
+    private void StartYouTubeManifestPrefetch(string trackId)
+    {
+        if (youtubePlaylistCancellation is not { } playlistCancellation ||
+            string.Equals(youtubeManifestPrefetchTrackId, trackId, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        CancelYouTubeManifestPrefetch();
+        var cancellation = CancellationTokenSource.CreateLinkedTokenSource(playlistCancellation.Token);
+        youtubeManifestPrefetchCancellation = cancellation;
+        youtubeManifestPrefetchTrackId = trackId;
+        var manifestTask = YouTube.Videos.Streams.GetManifestAsync(trackId, cancellation.Token).AsTask();
+        youtubeManifestPrefetchTask = manifestTask;
+        _ = ObserveYouTubeManifestPrefetchAsync(manifestTask, trackId);
+    }
+
+    private async Task ObserveYouTubeManifestPrefetchAsync(Task<StreamManifest> manifestTask, string trackId)
+    {
+        try
+        {
+            await manifestTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось заранее подготовить видео ({trackId}): {ex}");
+        }
+    }
+
+    private void PrefetchNextYouTubePlaylistManifest()
+    {
+        var tracks = youtubePlaylistTracks;
+        var trackOrder = youtubePlaylistTrackOrder;
+        var nextIndex = youtubePlaylistTrackIndex + 1;
+        if (tracks == null || trackOrder == null || nextIndex < 0 || nextIndex >= trackOrder.Count ||
+            trackOrder[nextIndex] < 0 || trackOrder[nextIndex] >= tracks.Count)
+            return;
+
+        StartYouTubeManifestPrefetch(tracks[trackOrder[nextIndex]].Id);
+    }
+
+    private void CancelYouTubeManifestPrefetch()
+    {
+        youtubeManifestPrefetchCancellation?.Cancel();
+        youtubeManifestPrefetchCancellation?.Dispose();
+        youtubeManifestPrefetchCancellation = null;
+        youtubeManifestPrefetchTask = null;
+        youtubeManifestPrefetchTrackId = null;
+    }
+
     private async Task<bool> PlayYouTubePlaylistTrackAsync(int index, CancellationToken cancellationToken)
     {
         var tracks = youtubePlaylistTracks;
@@ -785,23 +1667,35 @@ public partial class MainWindow : Window
         if (tracks == null || trackOrder == null || index < 0 || index >= trackOrder.Count) return false;
 
         var track = tracks[trackOrder[index]];
-        string? downloadPath = null;
         using var trackLoadCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         youtubeTrackLoadCancellation?.Cancel();
         youtubeTrackLoadCancellation = trackLoadCancellation;
         var trackLoadToken = trackLoadCancellation.Token;
+        CancellationTokenSource? consumedPrefetchCancellation = null;
         try
         {
-            PlaybackStatus.Text = "ЗАГРУЗКА АУДИО YOUTUBE";
+            PlaybackStatus.Text = "ПОДКЛЮЧЕНИЕ К YOUTUBE";
             CurrentTrackText.Text = track.Title;
             TrackTimeText.Visibility = Visibility.Collapsed;
             StartYouTubeThumbnailLoad(track);
-            var manifest = await YouTube.Videos.Streams.GetManifestAsync(track.Id, trackLoadToken);
+            Task<StreamManifest>? prefetchedManifestTask = null;
+            if (string.Equals(youtubeManifestPrefetchTrackId, track.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                prefetchedManifestTask = youtubeManifestPrefetchTask;
+                consumedPrefetchCancellation = youtubeManifestPrefetchCancellation;
+                youtubeManifestPrefetchTask = null;
+                youtubeManifestPrefetchCancellation = null;
+                youtubeManifestPrefetchTrackId = null;
+            }
+            else
+            {
+                CancelYouTubeManifestPrefetch();
+            }
+
+            var manifest = prefetchedManifestTask == null
+                ? await YouTube.Videos.Streams.GetManifestAsync(track.Id, trackLoadToken)
+                : await prefetchedManifestTask.WaitAsync(trackLoadToken);
             var audioStream = manifest.GetAudioOnlyStreams().GetWithHighestBitrate();
-            var cacheDirectory = Path.Combine(Path.GetTempPath(), "RadioTray");
-            Directory.CreateDirectory(cacheDirectory);
-            downloadPath = Path.Combine(cacheDirectory, $"youtube-{Guid.NewGuid():N}.{audioStream.Container.ToString().ToLowerInvariant()}");
-            await YouTube.Videos.Streams.DownloadAsync(audioStream, downloadPath, cancellationToken: trackLoadToken);
             trackLoadToken.ThrowIfCancellationRequested();
             if (!ReferenceEquals(tracks, youtubePlaylistTracks)) return false;
 
@@ -811,6 +1705,8 @@ public partial class MainWindow : Window
             DisposeCurrentMedia();
             youtubePlaylistTrackIndex = index;
             currentYouTubeTrackId = track.Id;
+            if (currentYouTubePlaylist != null)
+                currentYouTubePlaylist.YouTubeLastTrackId = track.Id;
             SaveState();
             currentStationName = track.Title;
             lastTrackMetadata = null;
@@ -820,15 +1716,14 @@ public partial class MainWindow : Window
             mediaMetadataHoldUntilUtc = DateTime.MinValue;
             advertisementBreak = false;
             advertisementBreakFromStream = false;
-            temporaryYouTubeAudioPath = downloadPath;
-            currentMedia = new Media(vlc!, new Uri(downloadPath));
+            currentMedia = new Media(vlc!, new Uri(audioStream.Url));
             currentMedia.AddOption($":network-caching={preferences.NetworkBufferMs}");
             currentMedia.MetaChanged += MediaMetaChanged;
             ApplyPlayerVolume();
             PlaybackStatus.Text = "ПОДГОТОВКА ТРЕКА";
             player.Play(currentMedia);
             metadataTimer.Start();
-            downloadPath = null;
+            PrefetchNextYouTubePlaylistManifest();
             return true;
         }
         catch (OperationCanceledException) when (trackLoadToken.IsCancellationRequested)
@@ -845,20 +1740,16 @@ public partial class MainWindow : Window
         }
         finally
         {
+            consumedPrefetchCancellation?.Dispose();
             if (ReferenceEquals(youtubeTrackLoadCancellation, trackLoadCancellation))
                 youtubeTrackLoadCancellation = null;
-            if (downloadPath != null)
-            {
-                try { File.Delete(downloadPath); }
-                catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
-            }
         }
     }
 
     private async Task AdvanceYouTubePlaylistAsync(int direction)
     {
-        if (isAdvancingYouTubePlaylist || youtubePlaylistTracks is not { Count: > 0 } tracks ||
-            youtubePlaylistTrackOrder is not { Count: > 0 } trackOrder ||
+        if (isAdvancingYouTubePlaylist || youtubePlaylistTracks is not { Count: > 0 } ||
+            youtubePlaylistTrackOrder is not { Count: > 0 } ||
             youtubePlaylistCancellation is not { } playlistCancellation)
             return;
 
@@ -868,9 +1759,22 @@ public partial class MainWindow : Window
         try
         {
             var index = youtubePlaylistTrackIndex + direction;
-            while (index >= 0 && index < trackOrder.Count)
+            while (index >= 0)
             {
                 playlistToken.ThrowIfCancellationRequested();
+                var trackOrder = youtubePlaylistTrackOrder;
+                if (trackOrder == null) break;
+                if (index >= trackOrder.Count)
+                {
+                    if (direction <= 0 || youtubePlaylistLoadingTask is not { IsCompleted: false }) break;
+
+                    var tracksChanged = youtubePlaylistTracksChanged;
+                    if (tracksChanged == null) break;
+                    await Task.WhenAny(tracksChanged.Task, youtubePlaylistLoadingTask);
+                    playlistToken.ThrowIfCancellationRequested();
+                    continue;
+                }
+
                 if (await PlayYouTubePlaylistTrackAsync(index, playlistToken)) return;
                 index += direction;
             }
@@ -897,12 +1801,16 @@ public partial class MainWindow : Window
             return;
 
         isYouTubeShuffleEnabled = !isYouTubeShuffleEnabled;
+        if (currentYouTubePlaylist != null)
+            currentYouTubePlaylist.YouTubeShuffleEnabled = isYouTubeShuffleEnabled;
         var playedCount = Math.Clamp(youtubePlaylistTrackIndex + 1, 0, youtubePlaylistTrackOrder.Count);
         if (isYouTubeShuffleEnabled)
             ShuffleYouTubeTracksFrom(youtubePlaylistTrackOrder, playedCount);
         else
             youtubePlaylistTrackOrder.Sort(playedCount, youtubePlaylistTrackOrder.Count - playedCount, Comparer<int>.Default);
+        PrefetchNextYouTubePlaylistManifest();
         UpdateYouTubeShuffleButton();
+        SaveState();
     }
 
     private static void ShuffleYouTubeTracks(List<int> tracks) => ShuffleYouTubeTracksFrom(tracks, 0);
@@ -924,18 +1832,37 @@ public partial class MainWindow : Window
         ShuffleYouTubePlaylistButton.Visibility = hasPlaylist ? Visibility.Visible : Visibility.Collapsed;
         ShuffleYouTubePlaylistButton.IsEnabled = hasPlaylist && !isAdvancingYouTubePlaylist;
         ShuffleYouTubePlaylistButton.ToolTip = isYouTubeShuffleEnabled ? "Перемешивание включено" : "Включить перемешивание";
-        ShuffleYouTubePlaylistButton.Foreground = (System.Windows.Media.Brush)FindResource(isYouTubeShuffleEnabled ? "ShuffleActiveBorder" : "Muted");
+        ShuffleYouTubePlaylistButton.SetResourceReference(Button.ForegroundProperty, isYouTubeShuffleEnabled ? "ShuffleActiveBorder" : "Muted");
         ShuffleYouTubePlaylistButton.SetResourceReference(Button.BackgroundProperty, isYouTubeShuffleEnabled ? "ShuffleActiveBackground" : "ShuffleBackground");
         ShuffleYouTubePlaylistButton.SetResourceReference(Button.BorderBrushProperty, isYouTubeShuffleEnabled ? "ShuffleActiveBorder" : "ShuffleBorder");
     }
 
-    private async Task PlayStationAsync(Station station, string? resumeYouTubeTrackId = null)
+    private async Task PlayStationAsync(
+        Station station,
+        string? resumeYouTubeTrackId = null,
+        bool retryYouTubePlaylistFromStart = false)
     {
         var isYouTubePlaylist = YouTubePlaylistLink.TryGetPlaylistId(station.Url, out _);
+        var previousYouTubeTrackId = isYouTubePlaylist &&
+            string.Equals(currentUrl, station.Url, StringComparison.OrdinalIgnoreCase)
+                ? currentYouTubeTrackId
+                : null;
+        currentYouTubePlaylist = isYouTubePlaylist
+            ? youtubePlaylists.FirstOrDefault(playlist =>
+                playlist.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase)) ?? station
+            : null;
+        var effectiveResumeYouTubeTrackId = isYouTubePlaylist && !retryYouTubePlaylistFromStart
+            ? resumeYouTubeTrackId ?? previousYouTubeTrackId ?? currentYouTubePlaylist?.YouTubeLastTrackId
+            : null;
+        isYouTubeShuffleEnabled =
+            currentYouTubePlaylist?.YouTubeShuffleEnabled ?? true;
         CancelYouTubeThumbnailLoad();
+        CancelYouTubeManifestPrefetch();
         youtubePlaylistCancellation?.Cancel();
         youtubePlaylistCancellation?.Dispose();
         youtubePlaylistCancellation = null;
+        youtubePlaylistLoadingTask = null;
+        youtubePlaylistTracksChanged = null;
         youtubePlaylistTracks = null;
         youtubePlaylistTrackOrder = null;
         youtubePlaylistTrackIndex = -1;
@@ -945,6 +1872,10 @@ public partial class MainWindow : Window
         var switchCancellation = new CancellationTokenSource();
         stationSwitchCancellation = switchCancellation;
         var cancellationToken = switchCancellation.Token;
+        if (isYouTubePlaylist)
+            youtubePlaylistCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (!string.IsNullOrWhiteSpace(effectiveResumeYouTubeTrackId))
+            StartYouTubeManifestPrefetch(effectiveResumeYouTubeTrackId);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -953,22 +1884,50 @@ public partial class MainWindow : Window
             lastPlayedStation = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Favorite = savedStation?.Favorite ?? station.Favorite, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
             selectedStation = savedStation ?? station;
             currentUrl = station.Url;
-            currentYouTubeTrackId = isYouTubePlaylist ? resumeYouTubeTrackId : null;
+            currentYouTubeTrackId = effectiveResumeYouTubeTrackId;
             NowPlaying.Text = station.Name;
             CurrentTrackText.Text = "Ожидание названия песни…";
+            PlaybackStatus.ToolTip = null;
             PlayButton.Content = "◌   Запуск…";
             PlaybackStatus.Text = "ПОДГОТОВКА ПРОИГРЫВАТЕЛЯ";
             SaveState();
+            var playerInitialization = EnsurePlayerAsync();
             List<YouTubePlaylistTrack>? playlistTracks = null;
+            var playlistLoadedProgressively = isYouTubePlaylist &&
+                string.IsNullOrWhiteSpace(effectiveResumeYouTubeTrackId);
             if (isYouTubePlaylist)
             {
                 PlaybackStatus.Text = "ЗАГРУЗКА YOUTUBE-ПЛЕЙЛИСТА";
-                playlistTracks = await LoadYouTubePlaylistTracksAsync(station.Url, cancellationToken);
+                if (playlistLoadedProgressively)
+                {
+                    playlistTracks = [];
+                    youtubePlaylistTracks = playlistTracks;
+                    var trackOrder = new List<int>();
+                    youtubePlaylistTrackOrder = trackOrder;
+                    youtubePlaylistTracksChanged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var firstTrackLoaded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    youtubePlaylistLoadingTask = LoadYouTubePlaylistTracksProgressivelyAsync(
+                        station.Url,
+                        playlistTracks,
+                        trackOrder,
+                        firstTrackLoaded,
+                        youtubePlaylistCancellation?.Token ?? cancellationToken);
+                    await Task.WhenAll(playerInitialization, firstTrackLoaded.Task);
+                }
+                else
+                {
+                    var playlistLoading = LoadYouTubePlaylistTracksAsync(station.Url, cancellationToken);
+                    await Task.WhenAll(playerInitialization, playlistLoading);
+                    playlistTracks = await playlistLoading;
+                }
+
                 if (playlistTracks.Count == 0)
                     throw new InvalidOperationException("В плейлисте нет доступных видео.");
             }
-
-            await EnsurePlayerAsync();
+            else
+            {
+                await playerInitialization;
+            }
             cancellationToken.ThrowIfCancellationRequested();
             metadataTimer.Stop();
             icyCancellation?.Cancel();
@@ -983,22 +1942,102 @@ public partial class MainWindow : Window
             advertisementBreakFromStream = false;
             if (playlistTracks != null)
             {
-                youtubePlaylistTracks = playlistTracks;
-                youtubePlaylistTrackOrder = Enumerable.Range(0, playlistTracks.Count).ToList();
-                if (isYouTubeShuffleEnabled)
-                    ShuffleYouTubeTracks(youtubePlaylistTrackOrder);
-                youtubePlaylistCancellation = new CancellationTokenSource();
+                var trackOrder = youtubePlaylistTrackOrder ?? throw new InvalidOperationException("Не удалось подготовить очередь YouTube-плейлиста.");
+                var resumeTrackIndex = -1;
+                if (!playlistLoadedProgressively)
+                {
+                    youtubePlaylistTracks = playlistTracks;
+                    trackOrder = Enumerable.Range(0, playlistTracks.Count).ToList();
+                    youtubePlaylistTrackOrder = trackOrder;
+                    resumeTrackIndex = string.IsNullOrWhiteSpace(effectiveResumeYouTubeTrackId)
+                        ? -1
+                        : playlistTracks.FindIndex(track => track.Id.Equals(effectiveResumeYouTubeTrackId, StringComparison.OrdinalIgnoreCase));
+                    if (resumeTrackIndex < 0 && !string.IsNullOrWhiteSpace(effectiveResumeYouTubeTrackId))
+                    {
+                        try
+                        {
+                            var resumedVideo = await YouTube.Videos.GetAsync(effectiveResumeYouTubeTrackId, cancellationToken);
+                            playlistTracks.Insert(0, new YouTubePlaylistTrack(
+                                resumedVideo.Id.Value,
+                                resumedVideo.Title,
+                                SelectThumbnailUrl(resumedVideo.Thumbnails, 96) ?? string.Empty));
+                            trackOrder = Enumerable.Range(0, playlistTracks.Count).ToList();
+                            youtubePlaylistTrackOrder = trackOrder;
+                            resumeTrackIndex = 0;
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"Не удалось найти сохранённое видео в плейлисте ({effectiveResumeYouTubeTrackId}): {ex}");
+                        }
+                    }
+                    if (isYouTubeShuffleEnabled)
+                    {
+                        if (resumeTrackIndex >= 0)
+                        {
+                            trackOrder.Remove(resumeTrackIndex);
+                            trackOrder.Insert(0, resumeTrackIndex);
+                            ShuffleYouTubeTracksFrom(trackOrder, 1);
+                        }
+                        else
+                        {
+                            ShuffleYouTubeTracks(trackOrder);
+                        }
+                    }
+                }
                 isAdvancingYouTubePlaylist = true;
                 UpdateYouTubeShuffleButton();
                 try
                 {
-                    using var playlistStartCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, youtubePlaylistCancellation.Token);
-                    var startIndex = string.IsNullOrWhiteSpace(resumeYouTubeTrackId)
+                    using var playlistStartCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellationToken,
+                        youtubePlaylistCancellation?.Token ?? cancellationToken);
+                    var startIndex = resumeTrackIndex < 0
                         ? 0
-                        : playlistTracks.FindIndex(track => track.Id.Equals(resumeYouTubeTrackId, StringComparison.OrdinalIgnoreCase));
-                    if (startIndex < 0) startIndex = 0;
-                    if (!await PlayYouTubePlaylistTrackAsync(startIndex, playlistStartCancellation.Token))
-                        throw new InvalidOperationException("Не удалось загрузить аудио первого видео из плейлиста.");
+                        : trackOrder.IndexOf(resumeTrackIndex);
+                    var trackIndex = startIndex;
+                    var wrappedToStart = false;
+                    var trackStarted = false;
+                    while (!trackStarted)
+                    {
+                        playlistStartCancellation.Token.ThrowIfCancellationRequested();
+                        if (youtubePlaylistTrackOrder is not { } currentTrackOrder) break;
+
+                        if (wrappedToStart && trackIndex >= startIndex) break;
+
+                        if (trackIndex < currentTrackOrder.Count)
+                        {
+                            trackStarted = await PlayYouTubePlaylistTrackAsync(trackIndex, playlistStartCancellation.Token);
+                            trackIndex++;
+                            continue;
+                        }
+
+                        if (youtubePlaylistLoadingTask is not { IsCompleted: false }) break;
+                        var tracksChanged = youtubePlaylistTracksChanged;
+                        if (tracksChanged != null)
+                        {
+                            await Task.WhenAny(tracksChanged.Task, youtubePlaylistLoadingTask);
+                            continue;
+                        }
+
+                        if (!playlistLoadedProgressively && !wrappedToStart && startIndex > 0)
+                        {
+                            wrappedToStart = true;
+                            trackIndex = 0;
+                            continue;
+                        }
+
+                        break;
+                    }
+
+                    if (!trackStarted)
+                    {
+                        PlaybackStatus.Text = "Не удалось загрузить видео из плейлиста";
+                        PlayButton.Content = "▶   Повторить";
+                    }
                 }
                 finally
                 {
@@ -1024,8 +2063,21 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (isYouTubePlaylist && !retryYouTubePlaylistFromStart && !cancellationToken.IsCancellationRequested)
+            {
+                System.Diagnostics.Debug.WriteLine($"Не удалось запустить YouTube-плейлист; повторяю запуск: {ex}");
+                PlaybackStatus.Text = "ПОВТОРНЫЙ ЗАПУСК ПЛЕЙЛИСТА";
+                CurrentTrackText.Text = "Запуск с начала плейлиста…";
+                await PlayStationAsync(station, retryYouTubePlaylistFromStart: true);
+                return;
+            }
+
             ApplyPlayerVolume();
             PlaybackStatus.Text = "ОШИБКА ЗАПУСКА ПРОИГРЫВАТЕЛЯ";
+            CurrentTrackText.Text = isYouTubePlaylist
+                ? "Не удалось запустить YouTube-плейлист"
+                : "Не удалось запустить воспроизведение";
+            PlaybackStatus.ToolTip = ex.Message;
             PlayButton.Content = "▶   Повторить";
             System.Diagnostics.Debug.WriteLine(ex);
         }
@@ -1158,6 +2210,7 @@ public partial class MainWindow : Window
 
     private void RefreshTrackMetadata(Media? media)
     {
+        if (youtubePlaylistTracks != null) return;
         if (media == null || !ReferenceEquals(media, currentMedia) || player?.IsPlaying != true) return;
         try
         {
@@ -1918,6 +2971,8 @@ public partial class MainWindow : Window
         _ = SearchOnlineAsync();
     }
 
+    private void CatalogQuickNavigationClick(object sender, RoutedEventArgs e) => SetSidebarSection(SidebarSection.Catalog);
+
     private void SetSidebarSection(SidebarSection section)
     {
         var showCatalog = section == SidebarSection.Catalog;
@@ -1937,42 +2992,151 @@ public partial class MainWindow : Window
         {
             searchTimer.Stop(); searchCancellation?.Cancel(); catalogRequestVersion++; isLoadingCatalogPage = false;
             hasNextCatalogPage = false; onlineStations.Clear(); CatalogStatus.Text = ""; BuildStationList();
+            if (isYouTubePlaylistView)
+            {
+                selectedStation = null;
+                StationList.SelectedItem = null;
+                hasNextYouTubePlaylistPage = true;
+                if (!isShowingFavoriteYouTubePlaylists)
+                {
+                    var genrePlaylistCount = selectedYouTubePlaylistGenreId == "all"
+                        ? youtubePlaylists.Count
+                        : youtubePlaylists.Count(playlist => playlist.PlaylistGenre == selectedYouTubePlaylistGenreId);
+                    var countToFill = Math.Max(0, YouTubePlaylistPageSize - genrePlaylistCount);
+                    if (countToFill > 0)
+                        _ = LoadMoreYouTubePlaylistsAsync(countToFill);
+                    else
+                        BuildStationList();
+                }
+            }
         }
     }
 
-    private void AddStationToLibraryClick(object sender, RoutedEventArgs e)
+    private async void AddStationToLibraryClick(object sender, RoutedEventArgs e)
     {
         var dialog = new AddStationWindow { Owner = this };
         if (dialog.ShowDialog() != true) return;
 
-        var isYouTubePlaylist = YouTubePlaylistLink.TryGetPlaylistId(dialog.StationUrl, out _);
-        ICollection<Station> collection = isYouTubePlaylist ? youtubePlaylists : stations;
-        var existingStation = collection.FirstOrDefault(x => x.Url.Equals(dialog.StationUrl, StringComparison.OrdinalIgnoreCase));
-        if (existingStation != null)
+        var playlistUrls = dialog.YouTubePlaylistUrls;
+        if (playlistUrls.Count == 0) return;
+
+        var playlistsById = new Dictionary<string, Station>(StringComparer.OrdinalIgnoreCase);
+        foreach (var existingPlaylist in youtubePlaylists)
+            if (YouTubePlaylistLink.TryGetPlaylistId(existingPlaylist.Url, out var existingId))
+                playlistsById.TryAdd(existingId, existingPlaylist);
+
+        var addedPlaylists = new List<Station>();
+        var newlyFavoritedPlaylists = new List<Station>();
+        var duplicateCount = 0;
+
+        foreach (var url in playlistUrls)
         {
-            MessageBox.Show(isYouTubePlaylist ? "Этот YouTube-плейлист уже добавлен." : "Станция с таким адресом уже есть в библиотеке.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (!YouTubePlaylistLink.TryGetPlaylistId(url, out var playlistId))
+            {
+                duplicateCount++;
+                continue;
+            }
+
+            if (playlistsById.TryGetValue(playlistId, out var existingPlaylist))
+            {
+                if (existingPlaylist.Favorite)
+                    duplicateCount++;
+                else
+                {
+                    existingPlaylist.Favorite = true;
+                    newlyFavoritedPlaylists.Add(existingPlaylist);
+                }
+                continue;
+            }
+
+            var name = playlistUrls.Count == 1 && dialog.StationName.Length > 0
+                ? dialog.StationName
+                : await GetYouTubePlaylistTitleAsync(playlistId);
+            var playlist = new Station
+            {
+                Name = name,
+                Url = $"https://www.youtube.com/playlist?list={Uri.EscapeDataString(playlistId)}",
+                Favorite = true
+            };
+            youtubePlaylists.Add(playlist);
+            knownYouTubePlaylistIds?.Add(playlistId);
+            playlistsById.Add(playlistId, playlist);
+            addedPlaylists.Add(playlist);
+        }
+
+        if (addedPlaylists.Count > 0 || newlyFavoritedPlaylists.Count > 0)
+        {
+            SaveState();
+            searchTimer.Stop();
+            searchCancellation?.Cancel();
+            catalogRequestVersion++;
+            isLoadingCatalogPage = false;
+            hasNextCatalogPage = false;
+            onlineStations.Clear();
+            isOnlineSearch = false;
+            isYouTubePlaylistView = true;
+            isShowingFavoriteYouTubePlaylists = false;
+            selectedYouTubePlaylistGenreId = "all";
+            selectedStation = null;
+            GenreBox.SelectedIndex = 0;
+            CountryBox.SelectedIndex = 0;
+            SearchBox.Clear();
+            UpdateCatalogControls();
+            BuildStationList();
+            selectedStation = addedPlaylists.FirstOrDefault() ?? newlyFavoritedPlaylists[0];
+            StationList.SelectedItem = selectedStation;
+        }
+
+        var result = addedPlaylists.Count == 0
+            ? "Новые плейлисты не добавлены."
+            : $"Добавлено плейлистов: {addedPlaylists.Count}. Они отмечены как избранные.";
+        if (newlyFavoritedPlaylists.Count > 0)
+            result += $" Уже сохранённые плейлисты отмечены избранными: {newlyFavoritedPlaylists.Count}.";
+        if (duplicateCount > 0) result += $" Уже добавлено и пропущено: {duplicateCount}.";
+        new AddPlaylistResultWindow(result) { Owner = this }.ShowDialog();
+    }
+
+    private void AddRadioStationClick(object sender, RoutedEventArgs e)
+    {
+        var dialog = new AddStationWindow(radioStationOnly: true) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        var station = new Station { Name = dialog.StationName, Url = dialog.StationUrl };
+        if (stations.Any(existing => existing.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase)))
+        {
+            AddPlaylistResultWindow.ShowMessage(this, "Радиостанция уже добавлена", "Радиостанция с таким адресом уже есть в библиотеке.");
             return;
         }
 
-        var station = new Station { Name = dialog.StationName, Url = dialog.StationUrl };
-        collection.Add(station);
-        SaveState();
+        if (FindBlacklistedStation(station) is { } blacklistedStation)
+        {
+            var restore = AddPlaylistResultWindow.ShowMessage(this, "Восстановить радиостанцию", "Эта станция находится в чёрном списке. Добавить её снова и убрать из списка блокировки?", MessageBoxButton.YesNo);
+            if (restore != MessageBoxResult.Yes) return;
+            RemoveFromStationBlacklist(blacklistedStation);
+            stationHealthFailures.Remove(blacklistedStation.Url);
+        }
 
-        searchTimer.Stop();
-        searchCancellation?.Cancel();
-        catalogRequestVersion++;
-        isLoadingCatalogPage = false;
-        hasNextCatalogPage = false;
-        onlineStations.Clear();
-        isOnlineSearch = false;
-        isYouTubePlaylistView = isYouTubePlaylist;
-        GenreBox.SelectedIndex = 0;
-        CountryBox.SelectedIndex = 0;
+        stations.Add(station);
+        SaveState();
         SearchBox.Clear();
-        UpdateCatalogControls();
+        SetSidebarSection(SidebarSection.Library);
         BuildStationList();
         StationList.SelectedItem = station;
         selectedStation = station;
+    }
+
+    private static async Task<string> GetYouTubePlaylistTitleAsync(string playlistId)
+    {
+        try
+        {
+            var playlist = await YouTube.Playlists.GetAsync(playlistId);
+            return string.IsNullOrWhiteSpace(playlist.Title) ? $"YouTube-плейлист {playlistId}" : playlist.Title;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Не удалось получить название YouTube-плейлиста {playlistId}: {ex.Message}");
+            return $"YouTube-плейлист {playlistId}";
+        }
     }
 
     private void WindowDrag(object sender, MouseButtonEventArgs e)
@@ -2152,17 +3316,18 @@ public partial class MainWindow : Window
             ? "Боковая панель скрыта в компактном режиме"
             : isSidebarOpen ? "Скрыть боковую панель" : "Показать боковую панель";
         SearchPanel.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
-        ModeFiltersRow.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
+        ModeFiltersRow.Visibility = !isCompactMode && isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        YouTubePlaylistGenresPanel.Visibility = !isCompactMode && isYouTubePlaylistView ? Visibility.Visible : Visibility.Collapsed;
         StationArea.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
         VolumePanel.Visibility = isCompactMode ? Visibility.Collapsed : Visibility.Visible;
         CompactVolumePanel.Visibility = isCompactMode ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumnSpan(PlayerInfoPanel, isCompactMode ? 1 : 2);
-        Grid.SetColumnSpan(TrackInfoRow, isCompactMode ? 2 : 3);
+        Grid.SetColumnSpan(TrackInfoRow, isCompactMode ? 1 : 2);
         Grid.SetColumnSpan(PlayerControlsPanel, 2);
 
         SearchRowDefinition.Height = isCompactMode ? new GridLength(0) : new GridLength(38);
         HeaderRowDefinition.Height = new GridLength(48);
-        ModeFiltersDefinition.Height = !isCompactMode && isOnlineSearch ? new GridLength(38) : new GridLength(0);
+        ModeFiltersDefinition.Height = !isCompactMode && (isOnlineSearch || isYouTubePlaylistView) ? new GridLength(38) : new GridLength(0);
         StationsRowDefinition.Height = isCompactMode ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         VolumeRowDefinition.Height = isCompactMode ? new GridLength(0) : new GridLength(34);
         PlayerPanelRowDefinition.Height = new GridLength(116);
@@ -2180,16 +3345,34 @@ public partial class MainWindow : Window
     {
         GenreBox.IsEnabled = isOnlineSearch;
         CountryBox.IsEnabled = isOnlineSearch;
-        if (!isCompactMode) ModeFiltersDefinition.Height = isOnlineSearch ? new GridLength(38) : new GridLength(0);
-        ModeFiltersRow.Height = isOnlineSearch ? 34 : 0;
-        CatalogActions.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
-        ActionsRow.Height = isOnlineSearch ? new GridLength(26) : new GridLength(0);
-        AddStationButton.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        StationList.ItemsPanel = isYouTubePlaylistView
+            ? (ItemsPanelTemplate)FindResource("YouTubePlaylistItemsPanel")
+            : defaultStationListItemsPanel;
+        StationList.ItemTemplate = isYouTubePlaylistView
+            ? (DataTemplate)FindResource("YouTubePlaylistItemTemplate")
+            : defaultStationListItemTemplate;
+        StationList.ItemContainerStyle = isYouTubePlaylistView
+            ? (Style)FindResource("YouTubePlaylistListItem")
+            : defaultStationListItemContainerStyle;
+        var showCatalogFilters = isOnlineSearch;
+        if (!isCompactMode) ModeFiltersDefinition.Height = showCatalogFilters || isYouTubePlaylistView ? new GridLength(38) : new GridLength(0);
+        ModeFiltersRow.Height = showCatalogFilters ? 34 : 0;
+        ModeFiltersRow.Visibility = showCatalogFilters && !isCompactMode ? Visibility.Visible : Visibility.Collapsed;
+        YouTubePlaylistGenresPanel.Visibility = isYouTubePlaylistView && !isCompactMode ? Visibility.Visible : Visibility.Collapsed;
+        var showCatalogFooter = isOnlineSearch || isYouTubePlaylistView;
+        CatalogActions.Visibility = showCatalogFooter ? Visibility.Visible : Visibility.Collapsed;
+        ActionsRow.Height = showCatalogFooter ? new GridLength(26) : new GridLength(0);
+        AddStationButton.Visibility = isYouTubePlaylistView && !isCompactMode ? Visibility.Visible : Visibility.Collapsed;
+        AddRadioStationButton.Visibility = isOnlineSearch && !isCompactMode ? Visibility.Visible : Visibility.Collapsed;
+        var showLibraryCatalogButton = !isOnlineSearch && !isYouTubePlaylistView;
+        LibraryCatalogColumn.Width = showLibraryCatalogButton ? new GridLength(82) : new GridLength(0);
+        LibraryCatalogButton.Visibility = showLibraryCatalogButton ? Visibility.Visible : Visibility.Collapsed;
         sidebarWindow.SetSelectedSection(isOnlineSearch
             ? SidebarSection.Catalog
             : isYouTubePlaylistView ? SidebarSection.YouTubePlaylists : SidebarSection.Library);
         GenreBox.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
         CountryBox.Visibility = isOnlineSearch ? Visibility.Visible : Visibility.Collapsed;
+        UpdateYouTubePlaylistGenreButtons();
     }
 
     private void CatalogFilterChanged(object sender, SelectionChangedEventArgs e)
@@ -2269,7 +3452,8 @@ public partial class MainWindow : Window
                     var candidates = found.Select(x => x.ToStation())
                         .Where(x => !string.IsNullOrWhiteSpace(x.Name) &&
                             Uri.TryCreate(x.Url, UriKind.Absolute, out var uri) &&
-                            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) &&
+                            !IsStationBlacklisted(x))
                         .ToList();
                     if (queryText.Length > 0)
                         candidates = candidates.OrderBy(x => GetStationSearchScore(x, normalizedQuery, searchTerms)).ToList();
@@ -2378,10 +3562,12 @@ public partial class MainWindow : Window
             return;
         }
         preferences = dialog.Preferences;
+        App.ApplyTheme(preferences.Theme);
+        sidebarWindow.SetSelectedSection(isYouTubePlaylistView ? SidebarSection.YouTubePlaylists : isOnlineSearch ? SidebarSection.Catalog : SidebarSection.Library);
         ApplyAudioProfile();
         tray?.RefreshClickActions();
         if (!RegisterGlobalHotkeys() && preferences.GlobalHotkeysEnabled)
-            MessageBox.Show("Некоторые горячие клавиши не удалось включить: эти сочетания уже используются другой программой.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
+            AddPlaylistResultWindow.ShowMessage(this, "Горячие клавиши", "Некоторые сочетания уже используются другой программой, поэтому включить их не удалось.");
         UpdateStartupRegistration();
         SaveState();
     }
@@ -2398,7 +3584,7 @@ public partial class MainWindow : Window
             var args = (preferences.StartMinimized ? " --minimized" : "") + (preferences.ResumeLastStation ? " --autoplay" : "");
             key.SetValue(name, $"\"{path}\"{args}");
         }
-        catch (Exception ex) { MessageBox.Show("Не удалось обновить автозапуск: " + ex.Message, "RadioTray", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        catch (Exception ex) { AddPlaylistResultWindow.ShowMessage(this, "Не удалось включить автозапуск", ex.Message); }
     }
 
     private static bool IsStartupEnabled()
@@ -2486,9 +3672,13 @@ public partial class MainWindow : Window
         foreach (Window ownedWindow in OwnedWindows.Cast<Window>().ToArray())
             ownedWindow.Close();
         searchTimer.Stop();
+        stationHealthTimer.Stop();
+        stationHealthCheckCancellation?.Cancel();
         metadataTimer.Stop();
         sleepTimer.Stop();
         stationSwitchCancellation?.Cancel();
+        youtubePlaylistDiscoveryCancellation?.Cancel();
+        CancelYouTubeManifestPrefetch();
         youtubePlaylistCancellation?.Cancel();
         youtubePlaylistCancellation?.Dispose();
         youtubePlaylistCancellation = null;
@@ -2531,16 +3721,12 @@ public partial class MainWindow : Window
             player = null;
             vlc = null;
 
-            var temporaryAudioPath = temporaryYouTubeAudioPath;
-            temporaryYouTubeAudioPath = null;
             await Task.Run(() =>
             {
                 TryCleanup(() => playerToDispose?.Stop());
                 TryCleanup(() => mediaToDispose?.Dispose());
                 TryCleanup(() => playerToDispose?.Dispose());
                 TryCleanup(() => libraryToDispose?.Dispose());
-                if (temporaryAudioPath != null)
-                    TryCleanup(() => File.Delete(temporaryAudioPath));
             });
         }
         catch (Exception ex)
@@ -2571,6 +3757,7 @@ public partial class MainWindow : Window
     {
         public List<Station>? Stations { get; set; }
         public List<Station>? YouTubePlaylists { get; set; }
+        public List<Station>? BlacklistedStations { get; set; }
         public Station? LastStation { get; set; }
         public string? CurrentUrl { get; set; }
         public string? CurrentYouTubeTrackId { get; set; }

@@ -37,7 +37,13 @@ public sealed class Station
 
     public string? Homepage { get; set; }
     public bool Favorite { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? YouTubeShuffleEnabled { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? YouTubeLastTrackId { get; set; }
     public string? Logo { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PlaylistGenre { get; set; }
 
     public string? Country
     {

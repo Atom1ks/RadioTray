@@ -8,9 +8,9 @@ using System.Text.Json;
 
 namespace RadioTray;
 
-internal sealed record AppRelease(Version Version, Uri InstallerUrl, string? Sha256);
+internal sealed record AppRelease(Version Version, Uri InstallerUrl, string? Sha256, DateTimeOffset? PublishedAt);
 internal sealed record InstallerDownloadProgress(long BytesReceived, long? TotalBytes);
-internal sealed record AppUpdateCheckResult(AppRelease? Release, bool IsUpToDate, string? Error);
+internal sealed record AppUpdateCheckResult(AppRelease? Release, AppRelease? LatestRelease, bool IsUpToDate, string? Error);
 
 internal static class AppUpdater
 {
@@ -62,7 +62,11 @@ internal static class AppUpdater
             throw new InvalidDataException("В релизе указан некорректный адрес установщика.");
 
         var sha256 = ReadSha256(asset);
-        return new AppRelease(version, downloadUrl, sha256);
+        var publishedAt = root.TryGetProperty("published_at", out var publishedAtElement) &&
+            publishedAtElement.TryGetDateTimeOffset(out var parsedPublishedAt)
+                ? parsedPublishedAt
+                : (DateTimeOffset?)null;
+        return new AppRelease(version, downloadUrl, sha256, publishedAt);
     }
 
     internal static bool IsNewer(AppRelease release) => release.Version > CurrentVersion;
@@ -79,11 +83,11 @@ internal static class AppUpdater
         {
             var release = await GetLatestReleaseAsync().ConfigureAwait(false);
             var isNewer = IsNewer(release);
-            return new AppUpdateCheckResult(isNewer ? release : null, !isNewer, null);
+            return new AppUpdateCheckResult(isNewer ? release : null, release, !isNewer, null);
         }
         catch (Exception ex)
         {
-            return new AppUpdateCheckResult(null, false, ex.Message);
+            return new AppUpdateCheckResult(null, null, false, ex.Message);
         }
     }
 
@@ -149,7 +153,7 @@ internal static class AppUpdater
     {
         Process.Start(new ProcessStartInfo(installerPath)
         {
-            Arguments = "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+            Arguments = "/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART",
             UseShellExecute = true
         });
     }

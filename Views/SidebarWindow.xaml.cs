@@ -23,21 +23,23 @@ public partial class SidebarWindow : Window
 
     public void SetSelectedSection(SidebarSection section)
     {
-        SetNavigationButtonState(LibraryNavigationButton, section == SidebarSection.Library);
-        SetNavigationButtonState(CatalogNavigationButton, section == SidebarSection.Catalog);
+        SetNavigationButtonState(LibraryNavigationButton, section == SidebarSection.Library || section == SidebarSection.Catalog);
         SetNavigationButtonState(YouTubePlaylistsNavigationButton, section == SidebarSection.YouTubePlaylists);
     }
 
     private void SetNavigationButtonState(System.Windows.Controls.Button button, bool isSelected)
     {
-        button.Background = isSelected ? (System.Windows.Media.Brush)FindResource("NavigationSelected") : System.Windows.Media.Brushes.Transparent;
-        button.Foreground = isSelected ? (System.Windows.Media.Brush)FindResource("Accent") : (System.Windows.Media.Brush)FindResource("MainText");
+        if (isSelected)
+            button.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, "NavigationSelected");
+        else
+            button.Background = System.Windows.Media.Brushes.Transparent;
+        button.SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, isSelected ? "Accent" : "MainText");
     }
 
     public void SetJoinedSide(bool isOnLeft)
     {
         SidebarBorder.Margin = new Thickness(4);
-        SidebarBorder.CornerRadius = isOnLeft ? new CornerRadius(17, 0, 0, 17) : new CornerRadius(0, 17, 17, 0);
+        SidebarBorder.CornerRadius = isOnLeft ? new CornerRadius(16, 0, 0, 16) : new CornerRadius(0, 16, 16, 0);
         SidebarBorder.BorderThickness = isOnLeft
             ? new Thickness(1, 1, 0, 1)
             : new Thickness(0, 1, 1, 1);
@@ -58,8 +60,6 @@ public partial class SidebarWindow : Window
     public void HideImmediately() => Hide();
 
     private void LibraryNavigationClick(object sender, RoutedEventArgs e) => SectionSelected?.Invoke(SidebarSection.Library);
-
-    private void CatalogNavigationClick(object sender, RoutedEventArgs e) => SectionSelected?.Invoke(SidebarSection.Catalog);
 
     private void YouTubePlaylistsNavigationClick(object sender, RoutedEventArgs e) => SectionSelected?.Invoke(SidebarSection.YouTubePlaylists);
 

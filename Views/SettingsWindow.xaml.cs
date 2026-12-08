@@ -15,15 +15,25 @@ public partial class SettingsWindow : Window
     private readonly List<AudioEqualizerProfile> customAudioProfiles;
     private readonly List<Slider> audioBandSliders = new();
     private bool loadingAudioProfile;
+    private readonly string? originalTheme;
+    private string selectedTheme = App.DefaultTheme;
 
     public SettingsWindow(RadioPreferences current)
     {
         InitializeComponent();
-        Closed += (_, _) => updateCancellation?.Cancel();
+        BerryThemeOption.Visibility = Visibility.Collapsed;
+        originalTheme = current.Theme;
+        Closed += (_, _) =>
+        {
+            updateCancellation?.Cancel();
+            if (DialogResult != true)
+                App.ApplyTheme(originalTheme);
+        };
         Loaded += async (_, _) => await ShowStartupUpdateCheckAsync();
         customAudioProfiles = (current.CustomAudioProfiles ?? new List<AudioEqualizerProfile>())
             .Select(CloneAudioProfile).ToList();
         InitializeAudioEqualizer(current);
+        SelectTheme(current.Theme);
         InstalledVersionText.Text = $"Установленная версия: {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "неизвестно"}";
         StartupBox.IsChecked = current.StartWithWindows;
         MinimizedBox.IsChecked = current.StartMinimized;
@@ -53,6 +63,10 @@ public partial class SettingsWindow : Window
         {
             var result = await AppUpdater.CheckForUpdatesAtStartupAsync();
             if (!IsLoaded) return;
+
+            LatestUpdateText.Text = result.LatestRelease == null
+                ? "Последнее обновление: дата недоступна."
+                : FormatPublishedAt(result.LatestRelease);
 
             if (result.Release != null)
             {
@@ -155,14 +169,16 @@ public partial class SettingsWindow : Window
         var frequencies = new[] { "60 Гц", "170 Гц", "310 Гц", "600 Гц", "1 кГц", "3 кГц", "6 кГц", "12 кГц", "14 кГц", "16 кГц" };
         for (var index = 0; index < frequencies.Length; index++)
         {
-            var valueText = new TextBlock { Text = "0.0 дБ", FontSize = 10, Foreground = (System.Windows.Media.Brush)FindResource("Muted"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            var valueText = new TextBlock { Text = "0.0 дБ", FontSize = 10, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            valueText.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
             var slider = new Slider { Minimum = -12, Maximum = 12, TickFrequency = 1, IsSnapToTickEnabled = true, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5, 0, 5, 0), Tag = valueText };
             slider.ValueChanged += AudioSettingChanged;
             var row = new Grid { Margin = new Thickness(0, 1, 0, 1) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
             row.ColumnDefinitions.Add(new ColumnDefinition());
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(53) });
-            var label = new TextBlock { Text = frequencies[index], FontSize = 10, Foreground = (System.Windows.Media.Brush)FindResource("Muted"), VerticalAlignment = VerticalAlignment.Center };
+            var label = new TextBlock { Text = frequencies[index], FontSize = 10, VerticalAlignment = VerticalAlignment.Center };
+            label.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
             Grid.SetColumn(slider, 1);
             Grid.SetColumn(valueText, 2);
             row.Children.Add(label);
@@ -347,6 +363,7 @@ public partial class SettingsWindow : Window
             {
                 UpdateStatusText.Text = "Проверяем наличие новой версии…";
                 var release = await AppUpdater.GetLatestReleaseAsync(cancellation.Token);
+                LatestUpdateText.Text = FormatPublishedAt(release);
                 if (!AppUpdater.IsNewer(release))
                 {
                     UpdateStatusText.Text = $"Установлена последняя версия ({AppUpdater.CurrentVersion}).";
@@ -381,7 +398,7 @@ public partial class SettingsWindow : Window
             var installerPath = await AppUpdater.DownloadInstallerAsync(releaseToInstall, progress, cancellation.Token);
             UpdateProgressBar.IsIndeterminate = false;
             UpdateProgressBar.Value = 100;
-            UpdateStatusText.Text = "Загрузка завершена. Устанавливаем обновление… RadioTray закроется и запустится снова после установки.";
+            UpdateStatusText.Text = "Загрузка завершена. RadioTray закроется; ход установки будет показан в отдельном окне. После установки приложение запустится снова.";
             AppUpdater.StartInstaller(installerPath);
             if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow)
                 mainWindow.ExitApplication();
@@ -409,6 +426,10 @@ public partial class SettingsWindow : Window
 
     private static string FormatBytes(long bytes) => $"{bytes / (1024d * 1024):0.0} МБ";
 
+    private static string FormatPublishedAt(AppRelease release) => release.PublishedAt is { } publishedAt
+        ? $"Последнее обновление: {publishedAt.ToLocalTime():dd.MM.yyyy HH:mm}"
+        : "Последнее обновление: дата недоступна.";
+
 
     private void StartupToggled(object sender, RoutedEventArgs e) => UpdateOptionAvailability();
 
@@ -423,7 +444,7 @@ public partial class SettingsWindow : Window
             HotkeyOptionsPanel.Opacity = enabled ? 1 : 0.45;
         }
         if (HotkeySettingsBorder != null)
-            HotkeySettingsBorder.Background = (System.Windows.Media.Brush)FindResource(enabled ? "Surface" : "Canvas");
+            HotkeySettingsBorder.SetResourceReference(Border.BackgroundProperty, enabled ? "Surface" : "Canvas");
     }
 
     private void UpdateOptionAvailability()
@@ -432,13 +453,30 @@ public partial class SettingsWindow : Window
         if (MinimizedBox != null) MinimizedBox.IsEnabled = enabled;
     }
 
+    private void SelectTheme(string? theme)
+    {
+        var options = new[] { MintThemeOption, OceanThemeOption, LightThemeOption, AmberThemeOption };
+        var selected = options.FirstOrDefault(option => string.Equals(option.Tag?.ToString(), theme, StringComparison.OrdinalIgnoreCase)) ?? MintThemeOption;
+        selected.IsChecked = true;
+        selectedTheme = selected.Tag?.ToString() ?? App.DefaultTheme;
+    }
+
+    private void ThemeOptionChecked(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.RadioButton { Tag: string theme })
+        {
+            selectedTheme = theme;
+            App.ApplyTheme(theme);
+        }
+    }
+
     private void SaveClick(object sender, RoutedEventArgs e)
     {
         if (capturingHotkeyButton != null)
         {
             capturingHotkeyButton.Content = previousHotkeyText;
             capturingHotkeyButton = null;
-            System.Windows.MessageBox.Show("Сначала нажмите клавишу для выбранного сочетания.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
+            AddPlaylistResultWindow.ShowMessage(this, "Сочетание клавиш", "Сначала нажмите клавишу для выбранного сочетания.");
             return;
         }
 
@@ -447,7 +485,7 @@ public partial class SettingsWindow : Window
             .ToArray();
         if (hotkeys.Distinct(StringComparer.OrdinalIgnoreCase).Count() != hotkeys.Length)
         {
-            System.Windows.MessageBox.Show("Назначьте для каждой команды уникальное сочетание клавиш.", "RadioTray", MessageBoxButton.OK, MessageBoxImage.Information);
+            AddPlaylistResultWindow.ShowMessage(this, "Сочетания клавиш", "Назначьте для каждой команды уникальное сочетание клавиш.");
             return;
         }
 
@@ -460,6 +498,7 @@ public partial class SettingsWindow : Window
             StartMinimized = MinimizedBox.IsChecked == true,
             ResumeLastStation = ResumeBox.IsChecked == true,
             HideOnClose = HideOnCloseBox.IsChecked == true,
+            Theme = selectedTheme,
             GlobalHotkeysEnabled = GlobalHotkeysBox.IsChecked == true,
             PlayPauseHotkey = hotkeys[0],
             PreviousStationHotkey = hotkeys[1],

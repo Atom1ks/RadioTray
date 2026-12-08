@@ -7,6 +7,7 @@ public sealed class RadioPreferences
     public bool ResumeLastStation { get; set; } = true;
     public bool HideOnClose { get; set; } = true;
     public int NetworkBufferMs { get; set; } = 1800;
+    public string Theme { get; set; } = "Mint";
     public int AudioProfile { get; set; }
     public string AudioProfileName { get; set; } = "";
     public float AudioEqualizerPreamp { get; set; }
