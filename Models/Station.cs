@@ -112,4 +112,6 @@ public sealed class Station
     public bool ShowFavoriteAction { get; set; }
     [JsonIgnore]
     public bool ShowRemoveAction { get; set; }
+    [JsonIgnore]
+    public bool IsYouTubePlaylistSearchResult { get; set; }
 }

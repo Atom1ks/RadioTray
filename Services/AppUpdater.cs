@@ -149,13 +149,25 @@ internal static class AppUpdater
         return destination;
     }
 
-    internal static void StartInstaller(string installerPath)
+    internal static Process StartInstaller(string installerPath)
     {
-        Process.Start(new ProcessStartInfo(installerPath)
+        return Process.Start(new ProcessStartInfo(installerPath)
         {
-            Arguments = "/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART",
+            Arguments = "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
             UseShellExecute = true
-        });
+        }) ?? throw new InvalidOperationException("Не удалось запустить установщик обновления.");
+    }
+
+    internal static void StartUpdateProgress(string installerPath, int parentProcessId)
+    {
+        var executablePath = Environment.ProcessPath
+            ?? throw new InvalidOperationException("Не удалось определить путь к RadioTray.exe.");
+        var startInfo = new ProcessStartInfo(executablePath);
+        startInfo.ArgumentList.Add("--install-update");
+        startInfo.ArgumentList.Add(installerPath);
+        startInfo.ArgumentList.Add(parentProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (Process.Start(startInfo) == null)
+            throw new InvalidOperationException("Не удалось открыть окно установки обновления.");
     }
 
     private static bool TryParseVersion(string tag, out Version version)

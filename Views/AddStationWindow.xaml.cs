@@ -52,8 +52,7 @@ public partial class AddStationWindow : Window
             return;
         }
 
-        var playlistUrls = YouTubePlaylistUrls;
-        if (urlTokens.Length > 0 && playlistUrls.Count > 0 &&
+        if (urlTokens.Length > 0 &&
             urlTokens.All(url => YouTubePlaylistLink.TryGetPlaylistId(url, out _)))
         {
             DialogResult = true;

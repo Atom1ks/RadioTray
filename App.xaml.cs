@@ -77,6 +77,15 @@ public partial class App : System.Windows.Application
             new System.Windows.RoutedEventHandler((_, args) => args.Handled = true),
             true);
 
+        if (e.Args.Length == 3 && e.Args[0] == "--install-update" &&
+            int.TryParse(e.Args[2], out var parentProcessId))
+        {
+            base.OnStartup(e);
+            MainWindow = new UpdateProgressWindow(e.Args[1], parentProcessId);
+            MainWindow.Show();
+            return;
+        }
+
         instanceMutex = new Mutex(true, SingleInstanceMutexName, out var createdNew);
         if (!createdNew)
         {
