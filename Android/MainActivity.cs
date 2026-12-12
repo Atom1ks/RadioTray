@@ -1,5 +1,6 @@
 using Android;
 using Android.App;
+using Android.Content;
 using Android.Content.PM;
 using Android.Graphics;
 using Android.OS;
@@ -135,6 +136,16 @@ public sealed class MainActivity : Activity
 
         if (savedState.Preferences.ResumeLastStation && savedState.LastStation != null)
             _ = StartPlaybackAsync(savedState.LastStation);
+
+        AndroidAppUpdater.HandleInstallIntent(this, Intent);
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        if (intent == null) return;
+
+        AndroidAppUpdater.HandleInstallIntent(this, intent);
     }
 
     protected override void OnDestroy()

@@ -19,6 +19,7 @@ internal static class AndroidAppUpdater
     private const string ReleasesUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases?per_page=100";
     private const string ReleasesFeedUrl = "https://github.com/Atom1ks/RadioTray/releases.atom";
     private const string ApkFileName = "RadioTray-Android.apk";
+    private const string InstallStatusAction = "RadioTray.InstallStatus";
     private const long MaximumApkSize = 256L * 1024 * 1024;
     private static readonly HttpClient Http = CreateHttpClient();
 
@@ -140,6 +141,8 @@ internal static class AndroidAppUpdater
             }
 
             var installIntent = new Intent(activity, typeof(MainActivity));
+            installIntent.SetAction(InstallStatusAction);
+            installIntent.AddFlags(ActivityFlags.ClearTop | ActivityFlags.SingleTop);
             var pendingIntentFlags = PendingIntentFlags.UpdateCurrent;
             if (OperatingSystem.IsAndroidVersionAtLeast(31))
                 pendingIntentFlags |= PendingIntentFlags.Mutable;
@@ -157,6 +160,20 @@ internal static class AndroidAppUpdater
             packageInstaller.AbandonSession(sessionId);
             throw;
         }
+    }
+
+    public static void HandleInstallIntent(Activity activity, Intent? intent)
+    {
+        if (intent == null || !string.Equals(intent.Action, InstallStatusAction, StringComparison.Ordinal)) return;
+        if (intent.GetIntExtra(PackageInstaller.ExtraStatus, int.MinValue) !=
+            (int)PackageInstallStatus.PendingUserAction)
+            return;
+
+        var confirmationIntent = OperatingSystem.IsAndroidVersionAtLeast(33)
+            ? intent.GetParcelableExtra(Intent.ExtraIntent, Java.Lang.Class.FromType(typeof(Intent))) as Intent
+            : intent.GetParcelableExtra(Intent.ExtraIntent) as Intent;
+        if (confirmationIntent != null)
+            activity.StartActivity(confirmationIntent);
     }
 
     private static HttpClient CreateHttpClient()
