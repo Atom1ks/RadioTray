@@ -30,13 +30,28 @@ jobs:
         run: dotnet publish .\RadioTray.csproj --configuration Release --runtime win-x64 --self-contained true --output .\Output\publish
 
       - name: Install Inno Setup
-        run: choco install innosetup --yes --no-progress
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $installer
+          $signature = Get-AuthenticodeSignature $installer
+          if ($signature.Status -ne 'Valid') {
+            throw "Inno Setup installer signature is not valid: $($signature.Status)."
+          }
+          $installDirectory = Join-Path $env:RUNNER_TEMP 'Inno Setup 7'
+          & $installer /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$installDirectory"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          if (-not (Test-Path (Join-Path $installDirectory 'ISCC.exe'))) {
+            throw 'Inno Setup compiler was not found after installation.'
+          }
 
       - name: Build installer
         shell: pwsh
         run: |
           $version = (dotnet msbuild .\RadioTray.csproj -getProperty:Version -nologo).Trim()
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $compiler = Join-Path $env:RUNNER_TEMP 'Inno Setup 7\ISCC.exe'
           if (-not (Test-Path $compiler)) {
             throw "Inno Setup compiler was not found at $compiler."
           }
