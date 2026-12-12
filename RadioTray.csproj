@@ -21,6 +21,9 @@
   <ItemGroup>
     <Content Include="Assets\radio.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="Android\**\*.cs" />
+  </ItemGroup>
   <Target Name="RemoveUnusedLibVlcArchitecture" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-x64'">
     <RemoveDir Directories="$(PublishDir)libvlc\win-x86" />
   </Target>

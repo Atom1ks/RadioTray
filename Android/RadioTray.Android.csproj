@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+    <ApplicationId>com.atom1ks.radiotray</ApplicationId>
+    <ApplicationTitle>RadioTray</ApplicationTitle>
+    <ApplicationVersion>1</ApplicationVersion>
+    <ApplicationDisplayVersion>1.0.8</ApplicationDisplayVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>RadioTray.Android</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="YoutubeExplode" Version="6.6.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Models\Station.cs" Link="Models\Station.cs" />
+    <Compile Include="..\Models\RadioBrowserStation.cs" Link="Models\RadioBrowserStation.cs" />
+    <Compile Include="..\Models\RadioPreferences.cs" Link="Models\RadioPreferences.cs" />
+    <Compile Include="..\Models\AudioEqualizerProfiles.cs" Link="Models\AudioEqualizerProfiles.cs" />
+    <Compile Include="..\Models\YouTubePlaylistLink.cs" Link="Models\YouTubePlaylistLink.cs" />
+  </ItemGroup>
+</Project>
