@@ -93,6 +93,8 @@ public sealed class MainActivity : Activity
     private string currentPage = "library";
     private string settingsTab = "theme";
     private bool showFavoritesOnly;
+    private bool isCheckingAndroidUpdates;
+    private string androidUpdateMessage = "";
     private bool wideLayout;
     private float uiScale = 1f;
     private RadioPlaybackState playbackState = RadioPlaybackState.Stopped;
@@ -1053,7 +1055,18 @@ public sealed class MainActivity : Activity
                 break;
             case "updates":
                 AddSettingsSectionLabel("ОБНОВЛЕНИЯ");
-                AddSettingsInfoCard("Версия Android", "Обновите приложение, установив свежий APK RadioTray.");
+                AddSettingsInfoCard("Установленная версия", AndroidAppUpdater.GetInstalledVersion(this).ToString());
+                AddText(pageContent, string.IsNullOrWhiteSpace(androidUpdateMessage)
+                    ? "Проверьте GitHub, чтобы скачать и установить обновление."
+                    : androidUpdateMessage, 12);
+                var updateCard = CreateSettingsCard();
+                var updateButton = CreateSettingsActionButton(
+                    isCheckingAndroidUpdates ? "Проверка…" : "Проверить обновления",
+                    () => _ = CheckForAndroidUpdatesAsync());
+                updateButton.Enabled = !isCheckingAndroidUpdates;
+                updateCard.AddView(updateButton, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MatchParent, Dp(44)));
+                pageContent.AddView(updateCard, CreateSettingsCardLayout());
                 break;
             case "theme":
                 RenderThemeSettings();
@@ -1064,6 +1077,58 @@ public sealed class MainActivity : Activity
         }
 
         if (!string.IsNullOrWhiteSpace(statusMessage)) AddText(pageContent, statusMessage, 13);
+    }
+
+    private async Task CheckForAndroidUpdatesAsync()
+    {
+        if (isCheckingAndroidUpdates) return;
+
+        isCheckingAndroidUpdates = true;
+        androidUpdateMessage = "Проверяю наличие новой версии…";
+        RenderPage();
+        try
+        {
+            var currentVersion = AndroidAppUpdater.GetInstalledVersion(this);
+            var release = await AndroidAppUpdater.CheckForUpdateAsync(currentVersion);
+            if (release == null)
+            {
+                androidUpdateMessage = $"Обновлений нет. Установлена версия {currentVersion}.";
+                return;
+            }
+
+            androidUpdateMessage = $"Найдена версия {release.Version}. Скачиваю APK…";
+            RenderPage();
+            var lastReportedPercent = -5;
+            var downloading = true;
+            var progress = new Progress<AndroidUpdateDownloadProgress>(downloadProgress =>
+            {
+                if (!downloading) return;
+                var percent = downloadProgress.TotalBytes is > 0
+                    ? (int)(downloadProgress.BytesReceived * 100 / downloadProgress.TotalBytes.Value)
+                    : -1;
+                if (percent >= 0 && percent < 100 && percent < lastReportedPercent + 5) return;
+                lastReportedPercent = percent;
+                androidUpdateMessage = percent >= 0
+                    ? $"Скачивание обновления: {percent}%."
+                    : "Скачиваю обновление…";
+                if (currentPage == "settings" && settingsTab == "updates") RenderPage();
+            });
+            var apkPath = await AndroidAppUpdater.DownloadApkAsync(this, release, progress);
+            downloading = false;
+            var installationStarted = await AndroidAppUpdater.TryInstallApkAsync(this, apkPath);
+            androidUpdateMessage = installationStarted
+                ? "Откройте системное окно Android и подтвердите установку обновления."
+                : "Разрешите RadioTray устанавливать приложения в настройках Android, затем проверьте обновления ещё раз.";
+        }
+        catch (Exception exception)
+        {
+            androidUpdateMessage = $"Не удалось обновить приложение: {exception.GetBaseException().Message}";
+        }
+        finally
+        {
+            isCheckingAndroidUpdates = false;
+            if (currentPage == "settings" && settingsTab == "updates") RenderPage();
+        }
     }
 
     private void RenderBehaviorSettings()
