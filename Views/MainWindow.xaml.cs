@@ -211,6 +211,7 @@ public partial class MainWindow : Window
     private int youtubePlaylistPlaybackVersion;
     private RadioPreferences preferences = new();
     private string? currentUrl;
+    private bool isTryingAlternativeStationUrl;
     private int stationCatalogVersion;
     private bool exiting;
     private bool shutdownCleanupStarted;
@@ -439,6 +440,7 @@ public partial class MainWindow : Window
     {
         Name = station.Name,
         Url = station.Url,
+        AlternativeUrl = station.AlternativeUrl,
         Homepage = station.Homepage,
         Favorite = station.Favorite,
         Logo = station.Logo,
@@ -497,7 +499,10 @@ public partial class MainWindow : Window
                 await concurrencyLimit.WaitAsync(token);
                 try
                 {
-                    return (Station: station, IsAvailable: await IsStationAvailableAsync(station.Url, token));
+                    var isAvailable = await IsStationAvailableAsync(station.Url, token);
+                    if (!isAvailable && !string.IsNullOrWhiteSpace(station.AlternativeUrl))
+                        isAvailable = await IsStationAvailableAsync(station.AlternativeUrl, token);
+                    return (Station: station, IsAvailable: isAvailable);
                 }
                 finally
                 {
@@ -1266,7 +1271,7 @@ public partial class MainWindow : Window
         var saved = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
         if (saved == null)
         {
-            saved = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
+            saved = new Station { Name = station.Name, Url = station.Url, AlternativeUrl = station.AlternativeUrl, Homepage = station.Homepage, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
             stations.Add(saved);
         }
         saved.Favorite = !saved.Favorite;
@@ -1358,6 +1363,19 @@ public partial class MainWindow : Window
             });
             mediaPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(() =>
             {
+                if (!isTryingAlternativeStationUrl && lastPlayedStation is { AlternativeUrl: { Length: > 0 } alternativeUrl } station &&
+                    Uri.TryCreate(alternativeUrl, UriKind.Absolute, out var alternativeUri) &&
+                    alternativeUri.Scheme is "http" or "https")
+                {
+                    isTryingAlternativeStationUrl = true;
+                    var fallbackStation = CopyStation(station);
+                    fallbackStation.Url = alternativeUrl;
+                    fallbackStation.AlternativeUrl = null;
+                    PlaybackStatus.Text = "ПОВТОРНОЕ ПОДКЛЮЧЕНИЕ К ПОТОКУ";
+                    _ = PlayStationAsync(fallbackStation);
+                    return;
+                }
+
                 ApplyPlayerVolume();
                 PlaybackStatus.Text = "Не удалось подключиться к потоку";
             });
@@ -2197,6 +2215,7 @@ public partial class MainWindow : Window
         var switchCancellation = new CancellationTokenSource();
         stationSwitchCancellation = switchCancellation;
         var cancellationToken = switchCancellation.Token;
+        isTryingAlternativeStationUrl = false;
         if (isYouTubePlaylist || isYouTubeVideo)
             youtubePlaylistCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         if (!string.IsNullOrWhiteSpace(effectiveResumeYouTubeTrackId))
@@ -2206,7 +2225,7 @@ public partial class MainWindow : Window
             cancellationToken.ThrowIfCancellationRequested();
 
             var savedStation = stations.FirstOrDefault(x => x.Url.Equals(station.Url, StringComparison.OrdinalIgnoreCase));
-            lastPlayedStation = new Station { Name = station.Name, Url = station.Url, Homepage = station.Homepage, Favorite = savedStation?.Favorite ?? station.Favorite, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
+            lastPlayedStation = new Station { Name = station.Name, Url = station.Url, AlternativeUrl = station.AlternativeUrl, Homepage = station.Homepage, Favorite = savedStation?.Favorite ?? station.Favorite, Logo = station.Logo, Country = station.Country, CountryCode = station.CountryCode, Tags = station.Tags, Language = station.Language, StationUuid = station.StationUuid, Bitrate = station.Bitrate };
             selectedStation = savedStation ?? station;
             currentUrl = station.Url;
             currentYouTubeTrackId = effectiveResumeYouTubeTrackId;

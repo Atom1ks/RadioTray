@@ -5,6 +5,7 @@ namespace RadioTray.Android;
 
 [Application(
     Label = "RadioTray",
+    Icon = "@drawable/radio",
     UsesCleartextTraffic = true,
     Theme = "@android:style/Theme.Material.NoActionBar")]
 public sealed class MainApplication : Application

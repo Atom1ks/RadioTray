@@ -125,6 +125,7 @@ public sealed class MainActivity : Activity
         ApplyTheme();
         RenderPage();
         RadioPlaybackService.PlaybackStateChanged += PlaybackStateChanged;
+        RadioPlaybackService.PlaybackFailed += PlaybackFailed;
         RadioPlaybackService.PlaybackCompleted += PlaybackCompleted;
         RadioPlaybackService.SyncPlaybackState();
 
@@ -139,11 +140,14 @@ public sealed class MainActivity : Activity
     protected override void OnDestroy()
     {
         RadioPlaybackService.PlaybackStateChanged -= PlaybackStateChanged;
+        RadioPlaybackService.PlaybackFailed -= PlaybackFailed;
         RadioPlaybackService.PlaybackCompleted -= PlaybackCompleted;
         catalogCancellation?.Cancel();
         youTubeCatalogCancellation?.Cancel();
         playbackCancellation?.Cancel();
         sleepCancellation?.Cancel();
+        if (IsFinishing)
+            RadioPlaybackService.Stop(this);
         SaveState();
         base.OnDestroy();
     }
@@ -1520,7 +1524,7 @@ public sealed class MainActivity : Activity
             originalYouTubeQueue.Clear();
             queueIndex = -1;
             UpdatePlayerQueueDetails();
-            RadioPlaybackService.Play(this, station.Url, station.Name, GetEqualizerProfileId());
+            RadioPlaybackService.Play(this, station.Url, station.Name, GetEqualizerProfileId(), station.AlternativeUrl);
         }
         catch (System.OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1628,6 +1632,11 @@ public sealed class MainActivity : Activity
             UpdatePlaybackControls(state, title);
             UpdatePlayerQueueDetails();
         });
+    }
+
+    private void PlaybackFailed(string message)
+    {
+        RunOnUiThread(() => playbackStatus.Text = message);
     }
 
     private void TogglePlayback()
@@ -1757,6 +1766,7 @@ public sealed class MainActivity : Activity
             {
                 Name = station.Name,
                 Url = station.Url,
+                AlternativeUrl = station.AlternativeUrl,
                 Homepage = station.Homepage,
                 Favorite = favorite,
                 Logo = station.Logo,
@@ -1769,7 +1779,7 @@ public sealed class MainActivity : Activity
                 PlaylistGenre = station.PlaylistGenre
             };
             target.Add(copy);
-            statusMessage = "Добавлено в библиотеку.";
+            statusMessage = "";
         }
         SaveState();
         RenderPage();

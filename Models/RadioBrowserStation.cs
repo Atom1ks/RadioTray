@@ -20,6 +20,8 @@ internal sealed class RadioBrowserStation
     {
         Name = string.IsNullOrWhiteSpace(Name) ? "Без названия" : Name.Trim(),
         Url = !string.IsNullOrWhiteSpace(UrlResolved) ? UrlResolved : Url ?? "",
+        AlternativeUrl = !string.IsNullOrWhiteSpace(UrlResolved) &&
+            !string.Equals(UrlResolved, Url, StringComparison.OrdinalIgnoreCase) ? Url : null,
         Homepage = Homepage,
         Logo = Favicon,
         Country = Country,

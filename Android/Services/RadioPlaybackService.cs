@@ -25,6 +25,7 @@ internal sealed class RadioPlaybackService : Service
     private const int NotificationId = 24;
     private const string PlaybackPreferencesName = "RadioPlayback";
     private const string PlaybackUrlKey = "url";
+    private const string PlaybackAlternativeUrlKey = "alternativeUrl";
     private const string PlaybackTitleKey = "title";
     private const string PlaybackProfileKey = "profile";
     private const string ActionPlay = "RadioTray.Play";
@@ -32,26 +33,30 @@ internal sealed class RadioPlaybackService : Service
     private const string ActionStop = "RadioTray.Stop";
     private const string ActionSettings = "RadioTray.Settings";
     private const string ExtraUrl = "url";
+    private const string ExtraAlternativeUrl = "alternativeUrl";
     private const string ExtraTitle = "title";
     private const string ExtraProfile = "profile";
     private MediaPlayer? player;
     private Equalizer? equalizer;
     private string title = "RadioTray";
     private string equalizerProfile = "original";
+    private string? fallbackUrl;
     private bool isPrepared;
     private bool isPlaying;
     private static string currentTitle = "RadioTray";
     private static RadioPlaybackState currentPlaybackState = RadioPlaybackState.Stopped;
 
     public static event Action<string, RadioPlaybackState>? PlaybackStateChanged;
+    public static event Action<string>? PlaybackFailed;
     public static event Action? PlaybackCompleted;
 
     public static void SyncPlaybackState() => PlaybackStateChanged?.Invoke(currentTitle, currentPlaybackState);
 
-    public static void Play(Context context, string url, string stationTitle, string profile)
+    public static void Play(Context context, string url, string stationTitle, string profile, string? alternativeUrl = null)
     {
         var intent = CreateIntent(context, ActionPlay);
         intent.PutExtra(ExtraUrl, url);
+        intent.PutExtra(ExtraAlternativeUrl, alternativeUrl);
         intent.PutExtra(ExtraTitle, stationTitle);
         intent.PutExtra(ExtraProfile, profile);
         Start(context, intent);
@@ -84,9 +89,11 @@ internal sealed class RadioPlaybackService : Service
             case ActionPlay:
                 title = intent.GetStringExtra(ExtraTitle) ?? "RadioTray";
                 equalizerProfile = intent.GetStringExtra(ExtraProfile) ?? "original";
-                SavePlaybackState(intent.GetStringExtra(ExtraUrl));
+                var url = intent.GetStringExtra(ExtraUrl);
+                var alternativeUrl = intent.GetStringExtra(ExtraAlternativeUrl);
+                SavePlaybackState(url, alternativeUrl);
                 StartForeground(NotificationId, BuildNotification());
-                StartPlayback(intent.GetStringExtra(ExtraUrl));
+                StartPlayback(url, alternativeUrl);
                 break;
             case ActionToggle:
                 TogglePlayback();
@@ -106,14 +113,7 @@ internal sealed class RadioPlaybackService : Service
 
     public override void OnTaskRemoved(Intent? rootIntent)
     {
-        if (HasSavedPlayback())
-        {
-            if (player == null)
-                RestorePlayback();
-            else
-                StartForeground(NotificationId, BuildNotification());
-        }
-
+        StopPlayback();
         base.OnTaskRemoved(rootIntent);
     }
 
@@ -134,7 +134,7 @@ internal sealed class RadioPlaybackService : Service
             context.StartService(intent);
     }
 
-    private void StartPlayback(string? url)
+    private void StartPlayback(string? url, string? alternativeUrl = null)
     {
         if (string.IsNullOrWhiteSpace(url))
         {
@@ -143,6 +143,7 @@ internal sealed class RadioPlaybackService : Service
         }
 
         ReleasePlayer();
+        fallbackUrl = IsAlternativeUrl(url, alternativeUrl) ? alternativeUrl : null;
         PublishState(RadioPlaybackState.Preparing);
         var nextPlayer = new MediaPlayer();
         player = nextPlayer;
@@ -172,12 +173,15 @@ internal sealed class RadioPlaybackService : Service
         nextPlayer.Error += (_, args) =>
         {
             args.Handled = true;
+            if (TryStartFallback(nextPlayer)) return;
+
             isPrepared = false;
             isPlaying = false;
             ClearPlaybackState();
             PublishState(RadioPlaybackState.Stopped);
             StopForegroundCompat();
             StopSelf();
+            PlaybackFailed?.Invoke("Не удалось подключиться к радиостанции. Проверьте ссылку или выберите другую станцию.");
         };
 
         try
@@ -187,9 +191,28 @@ internal sealed class RadioPlaybackService : Service
         }
         catch
         {
+            if (TryStartFallback(nextPlayer)) return;
+
             StopPlayback();
+            PlaybackFailed?.Invoke("Не удалось подключиться к радиостанции. Проверьте ссылку или выберите другую станцию.");
         }
     }
+
+    private bool TryStartFallback(MediaPlayer failedPlayer)
+    {
+        if (!ReferenceEquals(player, failedPlayer) || string.IsNullOrWhiteSpace(fallbackUrl)) return false;
+
+        var alternativeUrl = fallbackUrl;
+        fallbackUrl = null;
+        StartPlayback(alternativeUrl);
+        return true;
+    }
+
+    private static bool IsAlternativeUrl(string? url, string? alternativeUrl) =>
+        !string.IsNullOrWhiteSpace(alternativeUrl) &&
+        !string.Equals(url, alternativeUrl, StringComparison.OrdinalIgnoreCase) &&
+        Uri.TryCreate(alternativeUrl, UriKind.Absolute, out var uri) &&
+        (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
     private void TogglePlayback()
     {
@@ -226,10 +249,11 @@ internal sealed class RadioPlaybackService : Service
         PublishState(RadioPlaybackState.Stopped);
     }
 
-    private void SavePlaybackState(string? url)
+    private void SavePlaybackState(string? url, string? alternativeUrl)
     {
         var editor = GetSharedPreferences(PlaybackPreferencesName, FileCreationMode.Private)?.Edit();
         editor?.PutString(PlaybackUrlKey, url);
+        editor?.PutString(PlaybackAlternativeUrlKey, alternativeUrl);
         editor?.PutString(PlaybackTitleKey, title);
         editor?.PutString(PlaybackProfileKey, equalizerProfile);
         editor?.Apply();
@@ -243,11 +267,12 @@ internal sealed class RadioPlaybackService : Service
         var preferences = GetSharedPreferences(PlaybackPreferencesName, FileCreationMode.Private);
         var restoredUrl = preferences?.GetString(PlaybackUrlKey, null);
         if (string.IsNullOrWhiteSpace(restoredUrl)) return false;
+        var restoredAlternativeUrl = preferences?.GetString(PlaybackAlternativeUrlKey, null);
 
         title = preferences?.GetString(PlaybackTitleKey, "RadioTray") ?? "RadioTray";
         equalizerProfile = preferences?.GetString(PlaybackProfileKey, "original") ?? "original";
         StartForeground(NotificationId, BuildNotification());
-        StartPlayback(restoredUrl);
+        StartPlayback(restoredUrl, restoredAlternativeUrl);
         return true;
     }
 
@@ -255,6 +280,7 @@ internal sealed class RadioPlaybackService : Service
     {
         GetSharedPreferences(PlaybackPreferencesName, FileCreationMode.Private)?.Edit()
             ?.Remove(PlaybackUrlKey)
+            ?.Remove(PlaybackAlternativeUrlKey)
             ?.Apply();
     }
 

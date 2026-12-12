@@ -22,4 +22,11 @@
     <Compile Include="..\Models\AudioEqualizerProfiles.cs" Link="Models\AudioEqualizerProfiles.cs" />
     <Compile Include="..\Models\YouTubePlaylistLink.cs" Link="Models\YouTubePlaylistLink.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\drawable\radio.png" Link="Resources\drawable\radio.png" />
+  </ItemGroup>
+  <Target Name="GenerateAndroidApplicationIcon" BeforeTargets="PrepareForBuild">
+    <MakeDir Directories="$(IntermediateOutputPath)AndroidResources\drawable" />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Add-Type -AssemblyName System.Drawing; $icon = [System.Drawing.Icon]::new('$(MSBuildProjectDirectory)\..\Assets\radio.ico', 96, 96); $bitmap = $icon.ToBitmap(); $bitmap.Save('$(IntermediateOutputPath)AndroidResources\drawable\radio.png', [System.Drawing.Imaging.ImageFormat]::Png)&quot;" />
+  </Target>
 </Project>

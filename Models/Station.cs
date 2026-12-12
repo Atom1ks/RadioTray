@@ -35,6 +35,8 @@ public sealed class Station
         }
     }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AlternativeUrl { get; set; }
     public string? Homepage { get; set; }
     public bool Favorite { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

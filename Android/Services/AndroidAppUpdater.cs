@@ -6,6 +6,8 @@ using Android.Provider;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace RadioTray.Android.Services;
 
@@ -14,7 +16,8 @@ internal readonly record struct AndroidUpdateDownloadProgress(long BytesReceived
 
 internal static class AndroidAppUpdater
 {
-    private const string LatestReleaseUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases/latest";
+    private const string ReleasesUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases?per_page=100";
+    private const string ReleasesFeedUrl = "https://github.com/Atom1ks/RadioTray/releases.atom";
     private const string ApkFileName = "RadioTray-Android.apk";
     private const long MaximumApkSize = 256L * 1024 * 1024;
     private static readonly HttpClient Http = CreateHttpClient();
@@ -170,28 +173,45 @@ internal static class AndroidAppUpdater
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        using var response = await Http.GetAsync(LatestReleaseUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var response = await Http.GetAsync(ReleasesUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode == System.Net.HttpStatusCode.Forbidden && await IsRateLimitedAsync(response, timeout.Token))
+            return await GetLatestReleaseFromFeedAsync(currentVersion, timeout.Token);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-            throw new InvalidOperationException("Публичный GitHub-релиз RadioTray не найден.");
+            throw new InvalidOperationException("Публичные GitHub-релизы RadioTray не найдены.");
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
         var root = document.RootElement;
-        var tag = root.TryGetProperty("tag_name", out var tagElement) ? tagElement.GetString() : null;
+        if (root.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("GitHub вернул некорректный список релизов.");
+
+        foreach (var release in root.EnumerateArray())
+        {
+            if (release.TryGetProperty("prerelease", out var prereleaseElement) && prereleaseElement.ValueKind == JsonValueKind.True)
+                continue;
+            if (!release.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+                continue;
+
+            var asset = assets.EnumerateArray().FirstOrDefault(item =>
+                item.TryGetProperty("name", out var name) &&
+                string.Equals(name.GetString(), ApkFileName, StringComparison.OrdinalIgnoreCase));
+            if (asset.ValueKind != JsonValueKind.Object)
+                continue;
+
+            var tag = release.TryGetProperty("tag_name", out var tagElement) ? tagElement.GetString() : null;
+            var appRelease = CreateRelease(tag, asset);
+            return appRelease.Version > currentVersion ? appRelease : null;
+        }
+
+        throw new InvalidDataException($"В опубликованных GitHub-релизах отсутствует {ApkFileName}.");
+    }
+
+    private static AndroidAppRelease CreateRelease(string? tag, JsonElement asset)
+    {
         var versionText = tag?.TrimStart('v', 'V');
         if (!Version.TryParse(versionText, out var version))
             throw new InvalidDataException("В GitHub-релизе указана некорректная версия.");
-        if (version <= currentVersion) return null;
-
-        if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
-            throw new InvalidDataException("В GitHub-релизе нет файлов.");
-
-        var asset = assets.EnumerateArray().FirstOrDefault(item =>
-            item.TryGetProperty("name", out var name) &&
-            string.Equals(name.GetString(), ApkFileName, StringComparison.OrdinalIgnoreCase));
-        if (asset.ValueKind != JsonValueKind.Object)
-            throw new InvalidDataException($"В последнем GitHub-релизе отсутствует {ApkFileName}.");
 
         var urlText = asset.TryGetProperty("browser_download_url", out var urlElement) ? urlElement.GetString() : null;
         if (!Uri.TryCreate(urlText, UriKind.Absolute, out var apkUrl) || apkUrl.Scheme != Uri.UriSchemeHttps)
@@ -202,6 +222,65 @@ internal static class AndroidAppUpdater
             throw new InvalidDataException("Размер APK превышает допустимый предел.");
 
         return new AndroidAppRelease(version, apkUrl, ReadSha256(asset));
+    }
+
+    private static async Task<bool> IsRateLimitedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.FirstOrDefault() == "0")
+            return true;
+
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        return body.Contains("rate limit", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<AndroidAppRelease?> GetLatestReleaseFromFeedAsync(
+        Version currentVersion,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, ReleasesFeedUrl);
+        request.Headers.Accept.Clear();
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/atom+xml"));
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = 1_000_000
+        });
+        var document = XDocument.Load(reader);
+        XNamespace atomNamespace = "http://www.w3.org/2005/Atom";
+        var candidates = new List<(string Tag, Version Version)>();
+
+        foreach (var entry in document.Root?.Elements(atomNamespace + "entry") ?? Enumerable.Empty<XElement>())
+        {
+            var tag = entry.Element(atomNamespace + "id")?.Value
+                .Split('/', StringSplitOptions.RemoveEmptyEntries)
+                .LastOrDefault();
+            var versionText = tag?.TrimStart('v', 'V');
+            if (string.IsNullOrWhiteSpace(tag) || !Version.TryParse(versionText, out var version))
+                continue;
+
+            candidates.Add((tag, version));
+        }
+
+        foreach (var candidate in candidates.OrderByDescending(candidate => candidate.Version))
+        {
+            var apkUrl = new Uri($"https://github.com/Atom1ks/RadioTray/releases/download/{Uri.EscapeDataString(candidate.Tag)}/{ApkFileName}");
+            using var apkRequest = new HttpRequestMessage(HttpMethod.Head, apkUrl);
+            using var apkResponse = await Http.SendAsync(apkRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (apkResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
+                continue;
+
+            apkResponse.EnsureSuccessStatusCode();
+            return candidate.Version > currentVersion
+                ? new AndroidAppRelease(candidate.Version, apkUrl, null)
+                : null;
+        }
+
+        throw new InvalidDataException($"В Atom-ленте GitHub не найден файл {ApkFileName}.");
     }
 
     private static string? ReadSha256(JsonElement asset)
