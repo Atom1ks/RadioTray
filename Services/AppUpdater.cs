@@ -1,10 +1,13 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace RadioTray;
 
@@ -15,6 +18,7 @@ internal sealed record AppUpdateCheckResult(AppRelease? Release, AppRelease? Lat
 internal static class AppUpdater
 {
     private const string ReleasesUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases?per_page=100";
+    private const string ReleasesFeedUrl = "https://github.com/Atom1ks/RadioTray/releases.atom";
     private const string InstallerFileName = "RadioTray-Setup.exe";
     private const long MaximumInstallerSize = 256L * 1024 * 1024;
     private static readonly HttpClient Http = CreateHttpClient();
@@ -37,6 +41,8 @@ internal static class AppUpdater
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         using var response = await Http.GetAsync(ReleasesUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode == System.Net.HttpStatusCode.Forbidden && await IsRateLimitedAsync(response, timeout.Token))
+            return await GetLatestReleaseFromFeedAsync(timeout.Token);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
             throw new InvalidOperationException("GitHub Releases не найдены или репозиторий недоступен. Для автообновления нужен публичный релиз с установщиком.");
         response.EnsureSuccessStatusCode();
@@ -77,6 +83,64 @@ internal static class AppUpdater
         }
 
         throw new InvalidDataException("В опубликованных GitHub Release отсутствует файл RadioTray-Setup.exe.");
+    }
+
+    private static async Task<bool> IsRateLimitedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.FirstOrDefault() == "0")
+            return true;
+
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        return body.Contains("rate limit", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<AppRelease> GetLatestReleaseFromFeedAsync(CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, ReleasesFeedUrl);
+        request.Headers.Accept.Clear();
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/atom+xml"));
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = 1_000_000
+        });
+        var document = XDocument.Load(reader);
+        XNamespace atomNamespace = "http://www.w3.org/2005/Atom";
+        var candidates = new List<(Version Version, Uri InstallerUrl, DateTimeOffset? PublishedAt)>();
+
+        foreach (var entry in document.Root?.Elements(atomNamespace + "entry") ?? Enumerable.Empty<XElement>())
+        {
+            var tag = entry.Element(atomNamespace + "id")?.Value
+                .Split('/', StringSplitOptions.RemoveEmptyEntries)
+                .LastOrDefault();
+            if (string.IsNullOrWhiteSpace(tag) || !TryParseVersion(tag, out var version))
+                continue;
+
+            var installerUrl = new Uri($"https://github.com/Atom1ks/RadioTray/releases/download/{Uri.EscapeDataString(tag)}/{InstallerFileName}");
+            var publishedText = entry.Element(atomNamespace + "published")?.Value ?? entry.Element(atomNamespace + "updated")?.Value;
+            var publishedAt = DateTimeOffset.TryParse(publishedText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsedPublishedAt)
+                ? parsedPublishedAt
+                : (DateTimeOffset?)null;
+            candidates.Add((version, installerUrl, publishedAt));
+        }
+
+        foreach (var candidate in candidates.OrderByDescending(candidate => candidate.Version))
+        {
+            using var installerRequest = new HttpRequestMessage(HttpMethod.Head, candidate.InstallerUrl);
+            using var installerResponse = await Http.SendAsync(installerRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (installerResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
+                continue;
+
+            installerResponse.EnsureSuccessStatusCode();
+            return new AppRelease(candidate.Version, candidate.InstallerUrl, null, candidate.PublishedAt);
+        }
+
+        throw new InvalidDataException("В ленте GitHub Releases не найден Windows-установщик RadioTray-Setup.exe.");
     }
 
     internal static bool IsNewer(AppRelease release) => release.Version > CurrentVersion;
