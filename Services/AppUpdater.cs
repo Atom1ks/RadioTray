@@ -14,7 +14,7 @@ internal sealed record AppUpdateCheckResult(AppRelease? Release, AppRelease? Lat
 
 internal static class AppUpdater
 {
-    private const string LatestReleaseUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases/latest";
+    private const string ReleasesUrl = "https://api.github.com/repos/Atom1ks/RadioTray/releases?per_page=100";
     private const string InstallerFileName = "RadioTray-Setup.exe";
     private const long MaximumInstallerSize = 256L * 1024 * 1024;
     private static readonly HttpClient Http = CreateHttpClient();
@@ -36,37 +36,47 @@ internal static class AppUpdater
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        using var response = await Http.GetAsync(LatestReleaseUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var response = await Http.GetAsync(ReleasesUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-            throw new InvalidOperationException("GitHub Release не найден или репозиторий недоступен. Для автообновления нужен публичный релиз с установщиком.");
+            throw new InvalidOperationException("GitHub Releases не найдены или репозиторий недоступен. Для автообновления нужен публичный релиз с установщиком.");
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
         var root = document.RootElement;
-        var tag = root.TryGetProperty("tag_name", out var tagElement) ? tagElement.GetString() : null;
-        if (string.IsNullOrWhiteSpace(tag) || !TryParseVersion(tag, out var version))
-            throw new InvalidDataException("В GitHub Release указана некорректная версия.");
+        if (root.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("GitHub вернул некорректный список релизов.");
 
-        if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
-            throw new InvalidDataException("В GitHub Release нет установщика RadioTray.");
+        foreach (var release in root.EnumerateArray())
+        {
+            if (release.TryGetProperty("prerelease", out var prereleaseElement) && prereleaseElement.ValueKind == JsonValueKind.True)
+                continue;
+            if (!release.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+                continue;
 
-        var asset = assets.EnumerateArray().FirstOrDefault(item =>
-            item.TryGetProperty("name", out var name) &&
-            string.Equals(name.GetString(), InstallerFileName, StringComparison.OrdinalIgnoreCase));
-        if (asset.ValueKind != JsonValueKind.Object)
-            throw new InvalidDataException("В GitHub Release отсутствует файл RadioTray-Setup.exe.");
+            var asset = assets.EnumerateArray().FirstOrDefault(item =>
+                item.TryGetProperty("name", out var name) &&
+                string.Equals(name.GetString(), InstallerFileName, StringComparison.OrdinalIgnoreCase));
+            if (asset.ValueKind != JsonValueKind.Object)
+                continue;
 
-        var downloadUrlText = asset.TryGetProperty("browser_download_url", out var urlElement) ? urlElement.GetString() : null;
-        if (!Uri.TryCreate(downloadUrlText, UriKind.Absolute, out var downloadUrl) || downloadUrl.Scheme != Uri.UriSchemeHttps)
-            throw new InvalidDataException("В релизе указан некорректный адрес установщика.");
+            var tag = release.TryGetProperty("tag_name", out var tagElement) ? tagElement.GetString() : null;
+            if (string.IsNullOrWhiteSpace(tag) || !TryParseVersion(tag, out var version))
+                throw new InvalidDataException("В GitHub Release указана некорректная версия.");
 
-        var sha256 = ReadSha256(asset);
-        var publishedAt = root.TryGetProperty("published_at", out var publishedAtElement) &&
-            publishedAtElement.TryGetDateTimeOffset(out var parsedPublishedAt)
-                ? parsedPublishedAt
-                : (DateTimeOffset?)null;
-        return new AppRelease(version, downloadUrl, sha256, publishedAt);
+            var downloadUrlText = asset.TryGetProperty("browser_download_url", out var urlElement) ? urlElement.GetString() : null;
+            if (!Uri.TryCreate(downloadUrlText, UriKind.Absolute, out var downloadUrl) || downloadUrl.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidDataException("В релизе указан некорректный адрес установщика.");
+
+            var sha256 = ReadSha256(asset);
+            var publishedAt = release.TryGetProperty("published_at", out var publishedAtElement) &&
+                publishedAtElement.TryGetDateTimeOffset(out var parsedPublishedAt)
+                    ? parsedPublishedAt
+                    : (DateTimeOffset?)null;
+            return new AppRelease(version, downloadUrl, sha256, publishedAt);
+        }
+
+        throw new InvalidDataException("В опубликованных GitHub Release отсутствует файл RadioTray-Setup.exe.");
     }
 
     internal static bool IsNewer(AppRelease release) => release.Version > CurrentVersion;
