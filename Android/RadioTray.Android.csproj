@@ -6,14 +6,16 @@
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <ApplicationId>com.atom1ks.radiotray</ApplicationId>
     <ApplicationTitle>RadioTray</ApplicationTitle>
-    <ApplicationVersion>4</ApplicationVersion>
-    <ApplicationDisplayVersion>1.0.13</ApplicationDisplayVersion>
+    <ApplicationVersion>5</ApplicationVersion>
+    <ApplicationDisplayVersion>1.0.14</ApplicationDisplayVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>RadioTray.Android</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="YoutubeExplode" Version="6.6.4" />
+    <PackageReference Include="Xamarin.AndroidX.Media3.ExoPlayer" Version="1.11.1" />
+    <PackageReference Include="Xamarin.AndroidX.Media3.ExoPlayer.Hls" Version="1.11.1" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\Models\Station.cs" Link="Models\Station.cs" />
@@ -23,10 +25,13 @@
     <Compile Include="..\Models\YouTubePlaylistLink.cs" Link="Models\YouTubePlaylistLink.cs" />
   </ItemGroup>
   <ItemGroup>
-    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\drawable\radio.png" Link="Resources\drawable\radio.png" />
+    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\mipmap-mdpi\radio.png" Link="Resources\mipmap-mdpi\radio.png" />
+    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\mipmap-hdpi\radio.png" Link="Resources\mipmap-hdpi\radio.png" />
+    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\mipmap-xhdpi\radio.png" Link="Resources\mipmap-xhdpi\radio.png" />
+    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\mipmap-xxhdpi\radio.png" Link="Resources\mipmap-xxhdpi\radio.png" />
+    <AndroidResource Include="$(IntermediateOutputPath)AndroidResources\mipmap-xxxhdpi\radio.png" Link="Resources\mipmap-xxxhdpi\radio.png" />
   </ItemGroup>
-  <Target Name="GenerateAndroidApplicationIcon" BeforeTargets="PrepareForBuild">
-    <MakeDir Directories="$(IntermediateOutputPath)AndroidResources\drawable" />
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Add-Type -AssemblyName System.Drawing; $icon = [System.Drawing.Icon]::new('$(MSBuildProjectDirectory)\..\Assets\radio.ico', 96, 96); $bitmap = $icon.ToBitmap(); $bitmap.Save('$(IntermediateOutputPath)AndroidResources\drawable\radio.png', [System.Drawing.Imaging.ImageFormat]::Png)&quot;" />
+  <Target Name="GenerateAndroidApplicationIcons" BeforeTargets="PrepareForBuild">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\GenerateAndroidApplicationIcons.ps1&quot; -Source &quot;$(MSBuildProjectDirectory)\..\Assets\radio.ico&quot; -OutputDirectory &quot;$(IntermediateOutputPath)AndroidResources&quot;" />
   </Target>
 </Project>

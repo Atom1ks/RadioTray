@@ -1,9 +1,10 @@
 using Android.App;
 using Android.Content;
-using Android.Media;
 using Android.Media.Audiofx;
 using Android.OS;
 using Android.Runtime;
+using AndroidX.Media3.Common;
+using AndroidX.Media3.ExoPlayer;
 using RadioTray;
 
 namespace RadioTray.Android.Services;
@@ -23,6 +24,8 @@ internal enum RadioPlaybackState
 internal sealed class RadioPlaybackService : Service
 {
     private const int NotificationId = 24;
+    private const int ExoPlayerStateReady = 3;
+    private const int ExoPlayerStateEnded = 4;
     private const string PlaybackPreferencesName = "RadioPlayback";
     private const string PlaybackUrlKey = "url";
     private const string PlaybackAlternativeUrlKey = "alternativeUrl";
@@ -36,7 +39,8 @@ internal sealed class RadioPlaybackService : Service
     private const string ExtraAlternativeUrl = "alternativeUrl";
     private const string ExtraTitle = "title";
     private const string ExtraProfile = "profile";
-    private MediaPlayer? player;
+    private IExoPlayer? player;
+    private IPlayerListener? playerListener;
     private Equalizer? equalizer;
     private string title = "RadioTray";
     private string equalizerProfile = "original";
@@ -145,49 +149,21 @@ internal sealed class RadioPlaybackService : Service
         ReleasePlayer();
         fallbackUrl = IsAlternativeUrl(url, alternativeUrl) ? alternativeUrl : null;
         PublishState(RadioPlaybackState.Preparing);
-        var nextPlayer = new MediaPlayer();
+        var playerBuilder = new ExoPlayerBuilder(this);
+        playerBuilder.SetWakeMode(C.WakeModeNetwork);
+        var nextPlayer = playerBuilder.Build()!;
         player = nextPlayer;
-        var audioAttributes = new AudioAttributes.Builder();
-        audioAttributes.SetUsage(AudioUsageKind.Media);
-        audioAttributes.SetContentType(AudioContentType.Music);
-        nextPlayer.SetAudioAttributes(audioAttributes.Build());
-        nextPlayer.SetWakeMode(this, WakeLockFlags.Partial);
-        nextPlayer.Prepared += (_, _) =>
-        {
-            if (!ReferenceEquals(player, nextPlayer)) return;
-            nextPlayer.Start();
-            isPrepared = true;
-            isPlaying = true;
-            ApplyEqualizer();
-            UpdateNotification();
-            PublishState(RadioPlaybackState.Playing);
-        };
-        nextPlayer.Completion += (_, _) =>
-        {
-            isPrepared = false;
-            isPlaying = false;
-            ClearPlaybackState();
-            PublishState(RadioPlaybackState.Stopped);
-            PlaybackCompleted?.Invoke();
-        };
-        nextPlayer.Error += (_, args) =>
-        {
-            args.Handled = true;
-            if (TryStartFallback(nextPlayer)) return;
-
-            isPrepared = false;
-            isPlaying = false;
-            ClearPlaybackState();
-            PublishState(RadioPlaybackState.Stopped);
-            StopForegroundCompat();
-            StopSelf();
-            PlaybackFailed?.Invoke("Не удалось подключиться к радиостанции. Проверьте ссылку или выберите другую станцию.");
-        };
+        playerListener = new PlaybackListener(
+            state => HandlePlaybackStateChanged(nextPlayer, state),
+            playing => HandleIsPlayingChanged(nextPlayer, playing),
+            () => HandlePlayerError(nextPlayer));
+        nextPlayer.AddListener(playerListener);
 
         try
         {
-            nextPlayer.SetDataSource(url);
-            nextPlayer.PrepareAsync();
+            nextPlayer.SetMediaItem(MediaItem.FromUri(url));
+            nextPlayer.PlayWhenReady = true;
+            nextPlayer.Prepare();
         }
         catch
         {
@@ -198,7 +174,52 @@ internal sealed class RadioPlaybackService : Service
         }
     }
 
-    private bool TryStartFallback(MediaPlayer failedPlayer)
+    private void HandlePlaybackStateChanged(IExoPlayer activePlayer, int playbackState)
+    {
+        if (!ReferenceEquals(player, activePlayer)) return;
+
+        if (playbackState == ExoPlayerStateReady)
+        {
+            isPrepared = true;
+            isPlaying = activePlayer.IsPlaying;
+            ApplyEqualizer();
+            UpdateNotification();
+            PublishState(isPlaying ? RadioPlaybackState.Playing : RadioPlaybackState.Paused);
+        }
+        else if (playbackState == ExoPlayerStateEnded)
+        {
+            isPrepared = false;
+            isPlaying = false;
+            ClearPlaybackState();
+            PublishState(RadioPlaybackState.Stopped);
+            PlaybackCompleted?.Invoke();
+        }
+    }
+
+    private void HandleIsPlayingChanged(IExoPlayer activePlayer, bool playing)
+    {
+        if (!ReferenceEquals(player, activePlayer)) return;
+
+        isPlaying = playing;
+        if (!isPrepared) return;
+        UpdateNotification();
+        PublishState(playing ? RadioPlaybackState.Playing : RadioPlaybackState.Paused);
+    }
+
+    private void HandlePlayerError(IExoPlayer failedPlayer)
+    {
+        if (!ReferenceEquals(player, failedPlayer) || TryStartFallback(failedPlayer)) return;
+
+        isPrepared = false;
+        isPlaying = false;
+        ClearPlaybackState();
+        PublishState(RadioPlaybackState.Stopped);
+        StopForegroundCompat();
+        StopSelf();
+        PlaybackFailed?.Invoke("Не удалось подключиться к радиостанции. Проверьте ссылку или выберите другую станцию.");
+    }
+
+    private bool TryStartFallback(IExoPlayer failedPlayer)
     {
         if (!ReferenceEquals(player, failedPlayer) || string.IsNullOrWhiteSpace(fallbackUrl)) return false;
 
@@ -219,18 +240,9 @@ internal sealed class RadioPlaybackService : Service
         if (player == null || !isPrepared) return;
         try
         {
-            if (isPlaying)
-            {
-                player.Pause();
-                isPlaying = false;
-            }
+            if (isPlaying) player.Pause();
             else
-            {
-                player.Start();
-                isPlaying = true;
-            }
-            UpdateNotification();
-            PublishState(isPlaying ? RadioPlaybackState.Playing : RadioPlaybackState.Paused);
+                player.Play();
         }
         catch (Java.Lang.IllegalStateException)
         {
@@ -287,7 +299,7 @@ internal sealed class RadioPlaybackService : Service
     private void ApplyEqualizer()
     {
         if (player == null) return;
-        player.SetVolume(1f, 1f);
+        player.Volume = 1f;
 
         try
         {
@@ -319,7 +331,7 @@ internal sealed class RadioPlaybackService : Service
             if (profile.Preamp < 0)
             {
                 var preamp = Math.Pow(10, profile.Preamp / 20d);
-                player.SetVolume((float)preamp, (float)preamp);
+                player.Volume = (float)preamp;
             }
         }
         catch (Exception)
@@ -335,9 +347,35 @@ internal sealed class RadioPlaybackService : Service
         equalizer?.Release();
         equalizer = null;
         if (player == null) return;
+        if (playerListener != null)
+            player.RemoveListener(playerListener);
         player.Release();
         player.Dispose();
         player = null;
+        playerListener = null;
+    }
+
+    private sealed class PlaybackListener(
+        Action<int> playbackStateChanged,
+        Action<bool> isPlayingChanged,
+        Action playerError) : Java.Lang.Object, IPlayerListener
+    {
+        public void OnPlaybackStateChanged(int playbackState) => playbackStateChanged(playbackState);
+
+        public void OnIsPlayingChanged(bool isPlaying) => isPlayingChanged(isPlaying);
+
+        public void OnPlayerError(PlaybackException? error) => playerError();
+
+        public void OnPositionDiscontinuity(
+            PlayerPositionInfo? oldPosition,
+            PlayerPositionInfo? newPosition,
+            int reason)
+        {
+        }
+
+        public void OnSeekProcessed()
+        {
+        }
     }
 
     private Notification BuildNotification()
