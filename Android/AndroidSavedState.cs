@@ -34,13 +34,15 @@ internal sealed class AndroidSavedState
 
         YouTubePlaylists = saved.YouTubePlaylists ?? [];
         Stations = saved.Stations ?? [];
-        foreach (var playlist in Stations.Where(station => YouTubePlaylistLink.TryGetPlaylistId(station.Url, out _)).ToArray())
+        var knownPlaylistUrls = YouTubePlaylists
+            .Select(playlist => playlist.Url)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Stations.RemoveAll(station =>
         {
-            if (!YouTubePlaylists.Any(savedPlaylist =>
-                    savedPlaylist.Url.Equals(playlist.Url, StringComparison.OrdinalIgnoreCase)))
-                YouTubePlaylists.Add(playlist);
-            Stations.Remove(playlist);
-        }
+            if (!YouTubePlaylistLink.TryGetPlaylistId(station.Url, out _)) return false;
+            if (knownPlaylistUrls.Add(station.Url)) YouTubePlaylists.Add(station);
+            return true;
+        });
         LastStation = saved.LastStation;
         CurrentUrl = saved.CurrentUrl;
         CurrentYouTubeTrackId = saved.CurrentYouTubeTrackId;

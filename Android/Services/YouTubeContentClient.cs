@@ -5,7 +5,10 @@ using YoutubeExplode.Videos.Streams;
 
 namespace RadioTray.Android.Services;
 
-internal sealed record YouTubeTrack(string Id, string Title);
+internal sealed record YouTubeTrack(string Id, string Title)
+{
+    public string ThumbnailUrl => $"https://i.ytimg.com/vi/{Uri.EscapeDataString(Id)}/hqdefault.jpg";
+}
 
 internal sealed class YouTubePlaylistPager(IAsyncEnumerable<Station> source, CancellationToken cancellationToken) : IAsyncDisposable
 {
@@ -91,19 +94,17 @@ internal sealed class YouTubeContentClient
     }
 
 
-    public async Task<IReadOnlyList<YouTubeTrack>> GetPlaylistTracksAsync(
+    public async IAsyncEnumerable<YouTubeTrack> GetPlaylistTracksAsync(
         string playlistUrl,
-        CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var tracks = new List<YouTubeTrack>();
         var knownIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await foreach (var video in youtube.Playlists.GetVideosAsync(playlistUrl).WithCancellation(cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var id = video.Id.Value;
-            if (knownIds.Add(id)) tracks.Add(new YouTubeTrack(id, video.Title));
+            if (knownIds.Add(id)) yield return new YouTubeTrack(id, video.Title);
         }
-        return tracks;
     }
 
     public async Task<string> GetAudioUrlAsync(string videoId, CancellationToken cancellationToken)

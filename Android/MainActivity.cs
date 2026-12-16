@@ -6,7 +6,6 @@ using Android.Graphics;
 using Android.OS;
 using Android.Views;
 using Android.Widget;
-using System.Globalization;
 using RadioTray;
 using RadioTray.Android.Services;
 using Stream = Android.Media.Stream;
@@ -17,6 +16,7 @@ namespace RadioTray.Android;
 public sealed class MainActivity : Activity
 {
     private const int YouTubePlaylistPageSize = 12;
+    private const int PlaylistResumeSearchLimit = 25;
     private static readonly (string Label, string Tag)[] CatalogGenres =
     [
         ("Все жанры", ""),
@@ -39,7 +39,12 @@ public sealed class MainActivity : Activity
         ("classical", "Классика", "classical music playlist")
     ];
     private static readonly HttpClient YouTubeThumbnailClient = new() { Timeout = TimeSpan.FromSeconds(8) };
-    private static (string Label, string Code)[]? catalogCountries;
+    private static readonly (string Label, string Code)[] catalogCountries =
+    [
+        ("Все страны", ""),
+        ("Россия", "RU"),
+        ("Латвия", "LV")
+    ];
     private static readonly Dictionary<string, string[]> ThemePalettes = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Mint"] = ["#101216", "#191C23", "#8DE2C1", "#F4F6F8", "#9198A5"],
@@ -62,15 +67,19 @@ public sealed class MainActivity : Activity
     private LinearLayout pageContent = null!;
     private ScrollView? mainScrollView;
     private readonly List<(LinearLayout Item, TextView Icon, TextView Label, string Page)> navigationItems = [];
-    private readonly List<(View Row, Station Station, bool IsPlaylist)> libraryRows = [];
-    private TextView headerSubtitle = null!;
+    private readonly List<(View Cell, LinearLayout Tile, Station Station, bool IsPlaylist, LinearLayout GridRow)> libraryRows = [];
     private TextView nowPlaying = null!;
     private TextView playbackStatus = null!;
     private TextView queueBadge = null!;
+    private LinearLayout queueDropdown = null!;
+    private LinearLayout queueTrackList = null!;
+    private ScrollView queueDropdownScroll = null!;
+    private ImageView playerCover = null!;
     private TextView? libraryEmptyMessage;
     private Button? libraryFavoritesButton;
     private Button playPauseButton = null!;
-    private Button shuffleButton = null!;
+    private FrameLayout shuffleButton = null!;
+    private ImageView shuffleIcon = null!;
     private Button previousTrackButton = null!;
     private Button nextTrackButton = null!;
     private EditText? catalogSearchInput;
@@ -103,7 +112,10 @@ public sealed class MainActivity : Activity
     private CancellationTokenSource? catalogCancellation;
     private CancellationTokenSource? youTubeCatalogCancellation;
     private CancellationTokenSource? playbackCancellation;
+    private CancellationTokenSource? playlistTracksCancellation;
     private CancellationTokenSource? sleepCancellation;
+    private TaskCompletionSource playlistQueueChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool isLoadingPlaylistTracks;
     private int queueIndex = -1;
 
     protected override void OnCreate(Bundle? savedInstanceState)
@@ -156,6 +168,7 @@ public sealed class MainActivity : Activity
         catalogCancellation?.Cancel();
         youTubeCatalogCancellation?.Cancel();
         playbackCancellation?.Cancel();
+        playlistTracksCancellation?.Cancel();
         sleepCancellation?.Cancel();
         if (IsFinishing)
             RadioPlaybackService.Stop(this);
@@ -190,25 +203,6 @@ public sealed class MainActivity : Activity
         var mainContent = new LinearLayout(this) { Orientation = Orientation.Vertical };
         shell.AddView(mainContent, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1));
 
-        var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        header.SetGravity(GravityFlags.CenterVertical);
-        header.SetPadding(Dp(8), 0, Dp(8), 0);
-        var headerBackground = new global::Android.Graphics.Drawables.GradientDrawable();
-        headerBackground.SetColor(Color.ParseColor(CurrentThemePalette[1]));
-        headerBackground.SetCornerRadius(Dp(12));
-        headerBackground.SetStroke(Dp(1), Color.ParseColor(ThemeBorderColor));
-        header.Background = headerBackground;
-
-        header.AddView(CreateWaveformIcon());
-        var titleBlock = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        titleBlock.SetPadding(Dp(8), 0, Dp(4), 0);
-        titleBlock.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1);
-        titleBlock.AddView(CreateText("RadioTray", 16, true));
-        headerSubtitle = CreateText("0 станций", 10);
-        titleBlock.AddView(headerSubtitle);
-        header.AddView(titleBlock);
-        mainContent.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(52)));
-
         var scroll = new ScrollView(this);
         mainScrollView = scroll;
         scroll.ScrollChange += (_, _) => LoadMoreYouTubeWhenNearBottom();
@@ -230,14 +224,16 @@ public sealed class MainActivity : Activity
 
         var playerDetails = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         playerDetails.SetGravity(GravityFlags.CenterVertical);
-        var cover = CreateText("♫", 20, true);
-        cover.Gravity = GravityFlags.Center;
-        cover.SetTextColor(Color.ParseColor(AccentColorHex));
+        playerCover = new ImageView(this);
+        playerCover.SetImageResource(Resource.Drawable.song_note);
+        playerCover.SetColorFilter(Color.ParseColor(AccentColorHex));
+        playerCover.SetScaleType(ImageView.ScaleType.CenterCrop);
+        playerCover.SetPadding(Dp(8), Dp(8), Dp(8), Dp(8));
         var coverBackground = new global::Android.Graphics.Drawables.GradientDrawable();
         coverBackground.SetColor(Color.ParseColor(CurrentThemePalette[0]));
         coverBackground.SetCornerRadius(Dp(8));
-        cover.Background = coverBackground;
-        playerDetails.AddView(cover, new LinearLayout.LayoutParams(Dp(38), Dp(38)));
+        playerCover.Background = coverBackground;
+        playerDetails.AddView(playerCover, new LinearLayout.LayoutParams(Dp(38), Dp(38)));
 
         var trackDetails = new LinearLayout(this) { Orientation = Orientation.Vertical };
         trackDetails.SetPadding(Dp(8), 0, Dp(6), 0);
@@ -254,15 +250,47 @@ public sealed class MainActivity : Activity
         queueBadge = CreateText("РАДИО", 9, true);
         queueBadge.SetTextColor(Color.ParseColor(AccentColorHex));
         queueBadge.Clickable = true;
-        queueBadge.Click += (_, _) => ShowYouTubeQueue();
+        queueBadge.Click += (_, _) => ToggleYouTubeQueueDropdown();
         playerDetails.AddView(queueBadge);
         playerPanel.AddView(playerDetails);
+
+        queueDropdown = new LinearLayout(this) { Orientation = Orientation.Vertical, Visibility = ViewStates.Gone };
+        queueDropdown.SetPadding(Dp(8), Dp(6), Dp(8), Dp(6));
+        queueDropdown.Background = CreateRoundedBackground(CurrentThemePalette[0], ThemeBorderColor, 10);
+        var queueHeader = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        queueHeader.SetGravity(GravityFlags.CenterVertical);
+        var queueTitle = CreateText("ПЕСНИ В ОЧЕРЕДИ", 9, true);
+        queueTitle.SetTextColor(Color.ParseColor(AccentColorHex));
+        queueHeader.AddView(queueTitle, new LinearLayout.LayoutParams(0, Dp(28), 1));
+        var collapseQueueButton = CreatePlayerButton("Свернуть", "Свернуть очередь", ToggleYouTubeQueueDropdown);
+        collapseQueueButton.TextSize = Sp(10);
+        collapseQueueButton.SetPadding(Dp(8), 0, Dp(8), 0);
+        collapseQueueButton.Background = null;
+        queueHeader.AddView(collapseQueueButton, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WrapContent, Dp(28)));
+        queueDropdown.AddView(queueHeader);
+        queueDropdownScroll = new ScrollView(this) { FillViewport = false };
+        queueTrackList = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        queueDropdownScroll.AddView(queueTrackList, new ScrollView.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        queueDropdown.AddView(queueDropdownScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, Dp(216)));
+        var queueDropdownLayout = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        queueDropdownLayout.SetMargins(0, Dp(6), 0, 0);
+        playerPanel.AddView(queueDropdown, queueDropdownLayout);
 
         var controls = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         controls.SetGravity(GravityFlags.CenterVertical);
         controls.SetPadding(0, Dp(6), 0, 0);
-        shuffleButton = CreatePlayerButton("⤨", "Перемешивание", ShufflePlayback);
-        shuffleButton.TextSize = Sp(27);
+        shuffleButton = new FrameLayout(this) { Clickable = true, Focusable = true };
+        shuffleButton.ContentDescription = "Перемешивание";
+        shuffleButton.Click += (_, _) => ShufflePlayback();
+        shuffleIcon = new ImageView(this);
+        shuffleIcon.SetImageResource(Resource.Drawable.shuffle);
+        shuffleIcon.SetScaleType(ImageView.ScaleType.FitCenter);
+        shuffleButton.AddView(shuffleIcon, new FrameLayout.LayoutParams(
+            Dp(22), Dp(22), GravityFlags.Center));
         AddPlayerControl(controls, shuffleButton, Dp(42));
         previousTrackButton = CreatePlayerButton("‹", "Предыдущий трек", () => _ = PlayQueueTrackAsync(queueIndex - 1));
         AddPlayerControl(controls, previousTrackButton, Dp(38));
@@ -349,7 +377,6 @@ public sealed class MainActivity : Activity
 
     private void RenderPage()
     {
-        UpdateHeaderSubtitle();
         pageContent.RemoveAllViews();
         switch (currentPage)
         {
@@ -375,15 +402,35 @@ public sealed class MainActivity : Activity
         AddLibraryTabs();
         var isPlaylistTab = libraryTab == "playlists";
         var items = isPlaylistTab ? savedState.YouTubePlaylists : savedState.Stations;
-        foreach (var station in items)
+        var columns = wideLayout ? 3 : 2;
+        for (var start = 0; start < items.Count; start += columns)
         {
-            var row = CreateLibraryRow(station, isPlaylist: isPlaylistTab);
-            libraryRows.Add((row, station, isPlaylistTab));
-            pageContent.AddView(row);
+            var gridRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+            for (var column = 0; column < columns; column++)
+            {
+                var index = start + column;
+                var cell = new FrameLayout(this);
+                if (index < items.Count)
+                {
+                    var station = items[index];
+                    var tile = (LinearLayout)CreateLibraryTile(station, isPlaylistTab);
+                    cell.AddView(tile, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+                    libraryRows.Add((cell, tile, station, isPlaylistTab, gridRow));
+                }
+
+                var cellLayout = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1);
+                cellLayout.SetMargins(Dp(3), Dp(3), Dp(3), Dp(3));
+                gridRow.AddView(cell, cellLayout);
+            }
+
+            pageContent.AddView(gridRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
         }
         libraryEmptyMessage = CreateText("", 13);
         libraryEmptyMessage.SetPadding(Dp(8), Dp(16), Dp(8), Dp(8));
         pageContent.AddView(libraryEmptyMessage);
+        UpdateLibraryPlaybackHighlight();
         UpdateLibraryFilter();
         if (!string.IsNullOrWhiteSpace(statusMessage) && statusMessage != "Добавлено в библиотеку.")
             AddText(pageContent, statusMessage, 13);
@@ -483,16 +530,22 @@ public sealed class MainActivity : Activity
     private void UpdateLibraryFilter()
     {
         var visibleCount = 0;
-        foreach (var (row, station, isPlaylist) in libraryRows)
+        var visibleGridRows = new HashSet<LinearLayout>();
+        foreach (var (cell, _, station, isPlaylist, gridRow) in libraryRows)
         {
             var searchText = string.Join(" ", station.Name, station.Url, station.Country, station.Tags,
                 isPlaylist ? "youtube плейлист" : "радиостанция");
             var matches = (!showFavoritesOnly || station.Favorite) &&
                           (string.IsNullOrWhiteSpace(libraryQuery) ||
                            searchText.Contains(libraryQuery.Trim(), StringComparison.OrdinalIgnoreCase));
-            row.Visibility = matches ? ViewStates.Visible : ViewStates.Gone;
-            if (matches) visibleCount++;
+            cell.Visibility = matches ? ViewStates.Visible : ViewStates.Gone;
+            if (!matches) continue;
+            visibleCount++;
+            visibleGridRows.Add(gridRow);
         }
+
+        foreach (var gridRow in libraryRows.Select(item => item.GridRow).Distinct())
+            gridRow.Visibility = visibleGridRows.Contains(gridRow) ? ViewStates.Visible : ViewStates.Gone;
 
         if (libraryEmptyMessage == null) return;
         libraryEmptyMessage.Text = libraryRows.Count == 0
@@ -503,6 +556,33 @@ public sealed class MainActivity : Activity
                 ? libraryTab == "playlists" ? "Избранных плейлистов пока нет." : "Избранных радиостанций пока нет."
                 : "По этому запросу ничего не найдено.";
         libraryEmptyMessage.Visibility = visibleCount == 0 ? ViewStates.Visible : ViewStates.Gone;
+    }
+
+    private void UpdateLibraryPlaybackHighlight()
+    {
+        foreach (var (_, tile, station, isPlaylist, _) in libraryRows)
+        {
+            var isPlaying = IsLibraryItemPlaying(station, isPlaylist);
+            tile.Background = CreateRoundedBackground(
+                isPlaying ? ThemeSelectedSurfaceColor : CurrentThemePalette[1],
+                isPlaying ? AccentColorHex : ThemeBorderColor, 9);
+            if (tile.GetChildAt(1) is TextView name)
+                name.SetTextColor(Color.ParseColor(isPlaying ? AccentColorHex : TextColorHex));
+        }
+    }
+
+    private bool IsLibraryItemPlaying(Station station, bool isPlaylist)
+    {
+        if (playbackState != RadioPlaybackState.Playing || string.IsNullOrWhiteSpace(savedState.CurrentUrl))
+            return false;
+
+        if (savedState.CurrentUrl.Equals(station.Url, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return isPlaylist &&
+               YouTubePlaylistLink.TryGetPlaylistId(savedState.CurrentUrl, out var currentPlaylistId) &&
+               YouTubePlaylistLink.TryGetPlaylistId(station.Url, out var playlistId) &&
+               currentPlaylistId.Equals(playlistId, StringComparison.OrdinalIgnoreCase);
     }
 
     private void RenderCatalog()
@@ -565,13 +645,14 @@ public sealed class MainActivity : Activity
             menu.AddView(item, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(36)));
         }
 
-        var scrollView = new ScrollView(this) { FillViewport = true };
+        var scrollView = new ScrollView(this);
         scrollView.AddView(menu);
         var popupBackground = new global::Android.Graphics.Drawables.GradientDrawable();
         popupBackground.SetColor(Color.ParseColor(CurrentThemePalette[1]));
         popupBackground.SetCornerRadius(Dp(10));
         popupBackground.SetStroke(Dp(1), Color.ParseColor(ThemeBorderColor));
-        popup = new PopupWindow(scrollView, Dp(genre ? 184 : 232), Dp(288), true)
+        var popupHeight = Math.Min(options.Length * Dp(36), Dp(288));
+        popup = new PopupWindow(scrollView, Dp(genre ? 184 : 232), popupHeight, true)
         {
             OutsideTouchable = true,
             ClippingEnabled = true
@@ -582,31 +663,7 @@ public sealed class MainActivity : Activity
 
     private static (string Label, string Code)[] GetCatalogCountries()
     {
-        if (catalogCountries != null) return catalogCountries;
-
-        var countries = CultureInfo.GetCultures(CultureTypes.SpecificCultures)
-            .Select(culture => TryGetCatalogCountry(culture.Name))
-            .Where(country => country.HasValue)
-            .Select(country => country!.Value)
-            .GroupBy(country => country.Code, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .OrderBy(country => country.Label, StringComparer.CurrentCultureIgnoreCase)
-            .ToArray();
-        catalogCountries = [ ("Все страны", ""), .. countries ];
         return catalogCountries;
-    }
-
-    private static (string Label, string Code)? TryGetCatalogCountry(string cultureName)
-    {
-        try
-        {
-            var region = new RegionInfo(cultureName);
-            return (region.DisplayName, region.TwoLetterISORegionName);
-        }
-        catch (ArgumentException)
-        {
-            return null;
-        }
     }
 
     private Button CreateCatalogFilterButton(string text, string description, Action action, bool primary = false)
@@ -814,7 +871,10 @@ public sealed class MainActivity : Activity
             RunOnUiThread(() =>
             {
                 if (string.Equals(image.Tag?.ToString(), url, StringComparison.Ordinal))
+                {
+                    image.ClearColorFilter();
                     image.SetImageBitmap(bitmap);
+                }
                 else
                     bitmap.Dispose();
             });
@@ -824,7 +884,7 @@ public sealed class MainActivity : Activity
         }
     }
 
-    private void ToggleYouTubePlaylistFavorite(Station playlist)
+    private void ToggleYouTubePlaylistFavorite(Station playlist, bool removeFromLibraryWhenUnfavoriting = false)
     {
         var savedPlaylist = savedState.YouTubePlaylists.FirstOrDefault(saved =>
             saved.Url.Equals(playlist.Url, StringComparison.OrdinalIgnoreCase));
@@ -834,8 +894,17 @@ public sealed class MainActivity : Activity
             return;
         }
 
-        savedPlaylist.Favorite = !savedPlaylist.Favorite;
-        playlist.Favorite = savedPlaylist.Favorite;
+        if (removeFromLibraryWhenUnfavoriting && savedPlaylist.Favorite)
+        {
+            savedState.YouTubePlaylists.Remove(savedPlaylist);
+            playlist.Favorite = false;
+        }
+        else
+        {
+            savedPlaylist.Favorite = !savedPlaylist.Favorite;
+            playlist.Favorite = savedPlaylist.Favorite;
+        }
+
         SaveState();
         RenderPage();
     }
@@ -1358,39 +1427,69 @@ public sealed class MainActivity : Activity
         return (int)Math.Round(baseValue + (overlayValue - baseValue) * amount);
     }
 
-    private View CreateLibraryRow(Station station, bool isPlaylist)
+    private View CreateLibraryTile(Station station, bool isPlaylist)
     {
-        var row = CreateSurfaceRow();
-        row.SetPadding(Dp(5), Dp(3), Dp(4), Dp(3));
-        row.ContentDescription = $"Воспроизвести: {station.Name}";
-        row.Click += (_, _) => _ = StartPlaybackAsync(station);
+        var card = new LinearLayout(this) { Orientation = Orientation.Vertical, Clickable = true, Focusable = true };
+        card.SetPadding(Dp(8), Dp(8), Dp(8), Dp(6));
+        card.Background = CreateRoundedBackground(CurrentThemePalette[1], ThemeBorderColor, 9);
+        card.ContentDescription = $"Воспроизвести: {station.Name}";
+        card.Click += (_, _) => _ = StartPlaybackAsync(station);
 
-        var icon = isPlaylist ? CreateText("▶", 14, true) : (View)CreateWaveformIcon();
-        if (icon is TextView playlistIcon)
+        var artwork = new FrameLayout(this);
+        artwork.Background = CreateRoundedBackground(CurrentThemePalette[0], ThemeBorderColor, 8);
+        if (isPlaylist)
         {
-            playlistIcon.Gravity = GravityFlags.Center;
-            playlistIcon.SetTextColor(Color.ParseColor(AccentColorHex));
+            var placeholder = CreateText("▶", 22, true);
+            placeholder.Gravity = GravityFlags.Center;
+            placeholder.SetTextColor(Color.ParseColor(AccentColorHex));
+            artwork.AddView(placeholder, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+            var image = new ImageView(this);
+            image.SetScaleType(ImageView.ScaleType.CenterCrop);
+            image.Tag = station.Logo ?? "";
+            artwork.AddView(image, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+            if (!string.IsNullOrWhiteSpace(station.Logo)) _ = LoadYouTubeThumbnailAsync(image, station.Logo);
         }
-        row.AddView(icon, new LinearLayout.LayoutParams(Dp(28), Dp(30)));
+        else
+        {
+            AddStationArtwork(artwork, station);
+        }
+        card.AddView(artwork, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(82)));
 
-        var details = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        details.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1);
-        var name = CreateText(station.Name, 13, true);
-        name.SetSingleLine(true);
+        var name = CreateText(station.Name, 12, true);
+        name.SetMaxLines(2);
         name.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
-        details.AddView(name);
-        var subtitle = CreateText(isPlaylist ? "YouTube-плейлист" : station.Country ?? station.Url, 10);
+        name.SetPadding(Dp(2), Dp(5), Dp(2), 0);
+        card.AddView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(40)));
+
+        var subtitle = CreateText(isPlaylist ? "YouTube · Плейлист" : station.Country ?? station.Url, 10);
         subtitle.SetSingleLine(true);
         subtitle.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
-        details.AddView(subtitle);
-        row.AddView(details);
-        var removeButton = CreatePlayerButton("×", "Удалить из библиотеки", () => RemoveStation(station, isPlaylist));
-        removeButton.TextSize = Sp(19);
-        removeButton.SetTextColor(Color.ParseColor(TextColorHex));
-        removeButton.SetPadding(0, 0, 0, 0);
-        removeButton.Background = null;
-        row.AddView(removeButton, new LinearLayout.LayoutParams(Dp(34), Dp(34)));
-        return row;
+        subtitle.SetTextColor(MutedTextColor);
+        subtitle.SetPadding(Dp(2), 0, Dp(2), 0);
+        card.AddView(subtitle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(22)));
+
+        var actions = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        actions.SetGravity(GravityFlags.Right | GravityFlags.CenterVertical);
+        var actionButton = CreatePlayerButton(station.Favorite ? "★" : "☆",
+            station.Favorite ? "Убрать из избранного" : "Добавить в избранное",
+            () =>
+            {
+                if (isPlaylist)
+                    ToggleYouTubePlaylistFavorite(station, removeFromLibraryWhenUnfavoriting: true);
+                else
+                    ToggleCatalogFavorite(station);
+            });
+        actionButton.TextSize = Sp(20);
+        actionButton.SetTextColor(station.Favorite
+            ? Color.ParseColor(AccentColorHex)
+            : MutedTextColor);
+        actionButton.SetPadding(0, 0, 0, 0);
+        actionButton.Background = null;
+        actions.AddView(actionButton, new LinearLayout.LayoutParams(Dp(34), Dp(32)));
+        card.AddView(actions, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(34)));
+        return card;
     }
 
     private View CreateCatalogRow(Station station)
@@ -1413,8 +1512,9 @@ public sealed class MainActivity : Activity
         rowLayout.SetMargins(0, Dp(1), 0, Dp(1));
         row.LayoutParameters = rowLayout;
 
-        var waveform = CreateWaveformIcon();
-        row.AddView(waveform, new LinearLayout.LayoutParams(Dp(30), Dp(32)));
+        var artwork = new FrameLayout(this);
+        AddStationArtwork(artwork, station);
+        row.AddView(artwork, new LinearLayout.LayoutParams(Dp(30), Dp(32)));
         var name = CreateText(station.Name, 13, isCurrentStation);
         name.SetSingleLine(true);
         name.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
@@ -1429,6 +1529,21 @@ public sealed class MainActivity : Activity
         return row;
     }
 
+    private void AddStationArtwork(FrameLayout artwork, Station station)
+    {
+        var waveform = CreateWaveformIcon();
+        artwork.AddView(waveform, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent, GravityFlags.Center));
+        if (string.IsNullOrWhiteSpace(station.Logo)) return;
+
+        var image = new ImageView(this);
+        image.SetScaleType(ImageView.ScaleType.FitCenter);
+        image.Tag = station.Logo;
+        artwork.AddView(image, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+        _ = LoadYouTubeThumbnailAsync(image, station.Logo);
+    }
+
     private void ToggleCatalogFavorite(Station station)
     {
         var savedStation = savedState.Stations.FirstOrDefault(saved =>
@@ -1439,8 +1554,17 @@ public sealed class MainActivity : Activity
             return;
         }
 
-        savedStation.Favorite = !savedStation.Favorite;
-        station.Favorite = savedStation.Favorite;
+        if (savedStation.Favorite)
+        {
+            savedState.Stations.Remove(savedStation);
+            station.Favorite = false;
+        }
+        else
+        {
+            savedStation.Favorite = true;
+            station.Favorite = true;
+        }
+
         SaveState();
         RenderPage();
     }
@@ -1492,6 +1616,11 @@ public sealed class MainActivity : Activity
 
     private async Task StartPlaybackAsync(Station station)
     {
+        playlistTracksCancellation?.Cancel();
+        playlistTracksCancellation?.Dispose();
+        playlistTracksCancellation = null;
+        isLoadingPlaylistTracks = false;
+        SignalPlaylistQueueChanged();
         playbackCancellation?.Cancel();
         playbackCancellation = new CancellationTokenSource();
         var cancellationToken = playbackCancellation.Token;
@@ -1509,12 +1638,62 @@ public sealed class MainActivity : Activity
             if (YouTubePlaylistLink.TryGetPlaylistId(station.Url, out _))
             {
                 youTubeQueue.Clear();
-                youTubeQueue.AddRange(await YouTube.GetPlaylistTracksAsync(station.Url, cancellationToken));
-                if (youTubeQueue.Count == 0) throw new InvalidOperationException("В плейлисте нет доступных видео.");
                 originalYouTubeQueue.Clear();
-                originalYouTubeQueue.AddRange(youTubeQueue);
-                if (savedState.ShuffleEnabled) ApplyShuffleToQueue(resumeTrackId);
-                queueIndex = FindResumeTrackIndex(resumeTrackId);
+                queueIndex = -1;
+                playlistTracksCancellation = new CancellationTokenSource();
+                var playlistToken = playlistTracksCancellation.Token;
+                IAsyncEnumerator<YouTubeTrack>? trackEnumerator =
+                    YouTube.GetPlaylistTracksAsync(station.Url, playlistToken).GetAsyncEnumerator(playlistToken);
+                try
+                {
+                    var resumeTrackFound = string.IsNullOrWhiteSpace(resumeTrackId);
+                    var startupTrackLimit = resumeTrackFound ? 1 : PlaylistResumeSearchLimit;
+                    var hasMoreTracks = true;
+                    while (hasMoreTracks && youTubeQueue.Count < startupTrackLimit)
+                    {
+                        hasMoreTracks = await trackEnumerator.MoveNextAsync();
+                        if (!hasMoreTracks) break;
+
+                        var track = trackEnumerator.Current;
+                        youTubeQueue.Add(track);
+                        originalYouTubeQueue.Add(track);
+                        if (resumeTrackFound || track.Id.Equals(resumeTrackId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            resumeTrackFound = true;
+                            break;
+                        }
+                    }
+
+                    if (youTubeQueue.Count == 0)
+                        throw new InvalidOperationException("В плейлисте нет доступных видео.");
+
+                    queueIndex = resumeTrackFound ? FindResumeTrackIndex(resumeTrackId) : 0;
+                    if (savedState.ShuffleEnabled)
+                    {
+                        ApplyShuffleToQueue(youTubeQueue[queueIndex].Id);
+                        queueIndex = 0;
+                    }
+
+                    if (hasMoreTracks)
+                    {
+                        isLoadingPlaylistTracks = true;
+                        var remainingTracks = trackEnumerator;
+                        trackEnumerator = null;
+                        SignalPlaylistQueueChanged();
+                        _ = LoadRemainingPlaylistTracksAsync(remainingTracks, playlistToken);
+                    }
+                    else
+                    {
+                        await trackEnumerator.DisposeAsync();
+                        trackEnumerator = null;
+                    }
+                }
+                finally
+                {
+                    if (trackEnumerator != null) await trackEnumerator.DisposeAsync();
+                }
+
+                if (youTubeQueue.Count == 0) throw new InvalidOperationException("В плейлисте нет доступных видео.");
                 UpdatePlayerQueueDetails();
                 await PlayYouTubeTrackAsync(queueIndex, cancellationToken);
                 return;
@@ -1542,9 +1721,66 @@ public sealed class MainActivity : Activity
         }
         catch (Exception exception)
         {
-            statusMessage = $"Не удалось начать воспроизведение: {exception.Message}";
+            statusMessage = $"Не удалось начать воспроизведение: {FormatPlaybackError(exception)}";
             UpdatePlaybackControls(RadioPlaybackState.Stopped, station.Name);
             playbackStatus.Text = statusMessage;
+        }
+    }
+
+    private async Task LoadRemainingPlaylistTracksAsync(
+        IAsyncEnumerator<YouTubeTrack> trackEnumerator,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using (trackEnumerator)
+            {
+                var tracksSinceUiUpdate = 0;
+                while (await trackEnumerator.MoveNextAsync())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var track = trackEnumerator.Current;
+                    originalYouTubeQueue.Add(track);
+                    youTubeQueue.Add(track);
+                    tracksSinceUiUpdate++;
+                    SignalPlaylistQueueChanged();
+                    if (tracksSinceUiUpdate >= 8)
+                    {
+                        UpdatePlayerQueueDetails();
+                        tracksSinceUiUpdate = 0;
+                    }
+                }
+            }
+
+            if (savedState.ShuffleEnabled) ShuffleUpcomingTracks();
+        }
+        catch (System.OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            if (playlistTracksCancellation?.Token == cancellationToken)
+                playbackStatus.Text = $"Плейлист загружен частично: {FormatPlaybackError(exception)}";
+        }
+        finally
+        {
+            if (playlistTracksCancellation?.Token == cancellationToken)
+            {
+                isLoadingPlaylistTracks = false;
+                UpdatePlayerQueueDetails();
+                SignalPlaylistQueueChanged();
+            }
+        }
+    }
+
+    private void ShuffleUpcomingTracks()
+    {
+        var firstUpcomingIndex = Math.Max(0, queueIndex + 1);
+        for (var index = youTubeQueue.Count - 1; index > firstUpcomingIndex; index--)
+        {
+            var otherIndex = Random.Shared.Next(firstUpcomingIndex, index + 1);
+            (youTubeQueue[index], youTubeQueue[otherIndex]) =
+                (youTubeQueue[otherIndex], youTubeQueue[index]);
         }
     }
 
@@ -1558,26 +1794,73 @@ public sealed class MainActivity : Activity
     private async Task PlayYouTubeTrackAsync(int index, CancellationToken cancellationToken)
     {
         if (index < 0 || index >= youTubeQueue.Count) return;
-        queueIndex = index;
-        UpdatePlayerQueueDetails();
-        var track = youTubeQueue[index];
-        statusMessage = $"Загружаю: {track.Title}";
-        playbackStatus.Text = statusMessage;
-        savedState.CurrentYouTubeTrackId = track.Id;
-        SaveState();
-        var audioUrl = await YouTube.GetAudioUrlAsync(track.Id, cancellationToken);
-        RadioPlaybackService.Play(this, audioUrl, track.Title, GetEqualizerProfileId());
+        var skippedForbiddenTracks = 0;
+        while (index < youTubeQueue.Count)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            queueIndex = index;
+            UpdatePlayerQueueDetails();
+            var track = youTubeQueue[index];
+            playbackStatus.Text = "";
+            savedState.CurrentYouTubeTrackId = track.Id;
+            SaveState();
+
+            try
+            {
+                var audioUrl = await YouTube.GetAudioUrlAsync(track.Id, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                RadioPlaybackService.Play(this, audioUrl, track.Title, GetEqualizerProfileId());
+                return;
+            }
+            catch (System.Net.Http.HttpRequestException exception) when
+                   (exception.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                skippedForbiddenTracks++;
+                playbackStatus.Text = $"Трек недоступен (403), пропускаю ({skippedForbiddenTracks}): {track.Title}";
+                if (!await WaitForPlaylistTrackAsync(index, cancellationToken))
+                {
+                    throw new YouTubePlaybackUnavailableException(track.Id, skippedForbiddenTracks);
+                }
+
+                index++;
+            }
+        }
     }
 
     private async Task AdvanceYouTubeQueueAsync()
     {
-        if (youTubeQueue.Count == 0 || queueIndex + 1 >= youTubeQueue.Count)
+        if (youTubeQueue.Count == 0)
         {
-            if (youTubeQueue.Count > 0) playbackStatus.Text = "Плейлист завершён";
+            return;
+        }
+
+        var cancellationToken = playbackCancellation?.Token ?? CancellationToken.None;
+        if (!await WaitForPlaylistTrackAsync(queueIndex, cancellationToken))
+        {
+            playbackStatus.Text = "Плейлист завершён";
             return;
         }
 
         await PlayQueueTrackAsync(queueIndex + 1);
+    }
+
+    private async Task<bool> WaitForPlaylistTrackAsync(int currentIndex, CancellationToken cancellationToken)
+    {
+        while (currentIndex + 1 >= youTubeQueue.Count && isLoadingPlaylistTracks)
+        {
+            var changed = playlistQueueChanged.Task;
+            if (currentIndex + 1 < youTubeQueue.Count || !isLoadingPlaylistTracks) break;
+            await changed.WaitAsync(cancellationToken);
+        }
+
+        return currentIndex + 1 < youTubeQueue.Count;
+    }
+
+    private void SignalPlaylistQueueChanged()
+    {
+        var previousSignal = playlistQueueChanged;
+        playlistQueueChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        previousSignal.TrySetResult();
     }
 
     private async Task PlayQueueTrackAsync(int index)
@@ -1592,10 +1875,39 @@ public sealed class MainActivity : Activity
         catch (System.OperationCanceledException) when (playbackCancellation.IsCancellationRequested)
         {
         }
+        catch (YouTubePlaybackUnavailableException exception)
+        {
+            playbackStatus.Text = exception.Message;
+            var track = youTubeQueue.FirstOrDefault(item =>
+                item.Id.Equals(exception.TrackId, StringComparison.OrdinalIgnoreCase));
+            if (track != null) ShowYouTubeUnavailableDialog(track);
+        }
         catch (Exception exception)
         {
-            playbackStatus.Text = $"Не удалось переключить трек: {exception.Message}";
+            playbackStatus.Text = $"Не удалось переключить трек: {FormatPlaybackError(exception)}";
         }
+    }
+
+    private void ShowYouTubeUnavailableDialog(YouTubeTrack track)
+    {
+        var dialog = new AlertDialog.Builder(this);
+        dialog.SetTitle("YouTube ограничил воспроизведение");
+        dialog.SetMessage(
+            $"RadioTray не получила аудиопоток для «{track.Title}» (HTTP 403). Попробуйте открыть видео через YouTube или повторить позже.");
+        dialog.SetPositiveButton("Открыть в YouTube", (_, _) =>
+        {
+            var videoUrl = $"https://www.youtube.com/watch?v={Uri.EscapeDataString(track.Id)}";
+            try
+            {
+                StartActivity(new Intent(Intent.ActionView, global::Android.Net.Uri.Parse(videoUrl)));
+            }
+            catch (ActivityNotFoundException)
+            {
+                playbackStatus.Text = "Не найдено приложение для открытия видео YouTube.";
+            }
+        });
+        dialog.SetNegativeButton("Закрыть", (_, _) => { });
+        dialog.Show();
     }
 
     private void ShufflePlayback()
@@ -1693,14 +2005,44 @@ public sealed class MainActivity : Activity
                 playPauseButton.Enabled = savedState.LastStation != null;
                 break;
         }
+
+        UpdateLibraryPlaybackHighlight();
     }
 
     private void UpdatePlayerQueueDetails()
     {
         if (queueBadge == null) return;
+        var currentTrack = queueIndex >= 0 && queueIndex < youTubeQueue.Count
+            ? youTubeQueue[queueIndex]
+            : null;
+        if (currentTrack != null)
+        {
+            if (!string.Equals(playerCover.Tag?.ToString(), currentTrack.ThumbnailUrl, StringComparison.Ordinal))
+            {
+                playerCover.Tag = currentTrack.ThumbnailUrl;
+                playerCover.SetImageResource(Resource.Drawable.song_note);
+                playerCover.SetColorFilter(Color.ParseColor(AccentColorHex));
+                _ = LoadYouTubeThumbnailAsync(playerCover, currentTrack.ThumbnailUrl);
+            }
+        }
+        else if (!string.IsNullOrEmpty(playerCover.Tag?.ToString()))
+        {
+            playerCover.Tag = null;
+            playerCover.SetImageResource(Resource.Drawable.song_note);
+            playerCover.SetColorFilter(Color.ParseColor(AccentColorHex));
+        }
+
         queueBadge.Text = youTubeQueue.Count > 0 && queueIndex >= 0
-            ? $"ОЧЕРЕДЬ {queueIndex + 1}/{youTubeQueue.Count}"
+            ? string.Format("ОЧЕРЕДЬ {0}/{1}{2}", queueIndex + 1, youTubeQueue.Count, isLoadingPlaylistTracks ? "+" : "")
             : "РАДИО";
+        queueBadge.ContentDescription = youTubeQueue.Count > 0
+            ? $"Показать очередь, {youTubeQueue.Count} песен"
+            : "Очередь пуста";
+        queueBadge.Enabled = youTubeQueue.Count > 0;
+        if (youTubeQueue.Count == 0)
+            queueDropdown.Visibility = ViewStates.Gone;
+        else if (queueDropdown.Visibility == ViewStates.Visible)
+            RenderYouTubeQueueDropdown();
         shuffleButton.Visibility = youTubeQueue.Count > 0 && queueIndex >= 0
             ? ViewStates.Visible
             : ViewStates.Gone;
@@ -1708,24 +2050,97 @@ public sealed class MainActivity : Activity
         shuffleBackground.SetColor(Color.ParseColor(savedState.ShuffleEnabled ? AccentColorHex : CurrentThemePalette[1]));
         shuffleBackground.SetCornerRadius(Dp(9));
         shuffleButton.Background = shuffleBackground;
-        shuffleButton.SetTextColor(Color.ParseColor(savedState.ShuffleEnabled ? CurrentThemePalette[0] : TextColorHex));
+        shuffleIcon.SetColorFilter(Color.ParseColor(savedState.ShuffleEnabled ? CurrentThemePalette[0] : TextColorHex));
         shuffleButton.ContentDescription = savedState.ShuffleEnabled ? "Перемешивание включено" : "Перемешивание выключено";
         previousTrackButton.Enabled = youTubeQueue.Count > 0 && queueIndex > 0;
-        nextTrackButton.Enabled = youTubeQueue.Count > 0 && queueIndex + 1 < youTubeQueue.Count;
+        nextTrackButton.Enabled = youTubeQueue.Count > 0 &&
+                                  (queueIndex + 1 < youTubeQueue.Count || isLoadingPlaylistTracks);
         previousTrackButton.Alpha = previousTrackButton.Enabled ? 1f : 0.45f;
         nextTrackButton.Alpha = nextTrackButton.Enabled ? 1f : 0.45f;
     }
 
-    private void ShowYouTubeQueue()
+    private static string FormatPlaybackError(Exception exception) =>
+        exception is System.Net.Http.HttpRequestException
+            { StatusCode: System.Net.HttpStatusCode.Forbidden }
+            ? "YouTube запретил доступ к аудиопотоку (HTTP 403). Попробуйте другой трек."
+            : exception.Message;
+
+    private void ToggleYouTubeQueueDropdown()
     {
         if (youTubeQueue.Count == 0) return;
-        var titles = youTubeQueue.Select((track, index) =>
-            $"{(index == queueIndex ? "▶  " : "")} {index + 1}. {track.Title}").ToArray();
-        var dialog = new AlertDialog.Builder(this);
-        dialog.SetTitle($"Очередь воспроизведения · {youTubeQueue.Count}");
-        dialog.SetItems(titles, (_, args) => _ = PlayQueueTrackAsync(args.Which));
-        dialog.SetNegativeButton("Закрыть", (_, _) => { });
-        dialog.Show();
+
+        queueDropdown.Visibility = queueDropdown.Visibility == ViewStates.Visible
+            ? ViewStates.Gone
+            : ViewStates.Visible;
+        if (queueDropdown.Visibility == ViewStates.Visible)
+            RenderYouTubeQueueDropdown();
+    }
+
+    private void RenderYouTubeQueueDropdown()
+    {
+        queueTrackList.RemoveAllViews();
+        View? currentTrackView = null;
+        for (var index = 0; index < youTubeQueue.Count; index++)
+        {
+            var trackIndex = index;
+            var isCurrent = index == queueIndex;
+            var row = CreateYouTubeQueueRow(youTubeQueue[index], index, isCurrent);
+            row.Click += (_, _) => _ = PlayQueueTrackAsync(trackIndex);
+            queueTrackList.AddView(row);
+            if (isCurrent) currentTrackView = row;
+        }
+
+        if (currentTrackView != null)
+            queueDropdownScroll.Post(() => queueDropdownScroll.SmoothScrollTo(
+                0, Math.Max(0, currentTrackView.Top - Dp(48))));
+    }
+
+    private View CreateYouTubeQueueRow(YouTubeTrack track, int index, bool isCurrent)
+    {
+        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal, Clickable = true, Focusable = true };
+        row.SetGravity(GravityFlags.CenterVertical);
+        row.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+        row.Background = CreateRoundedBackground(
+            isCurrent ? ThemeSelectedSurfaceColor : CurrentThemePalette[1],
+            isCurrent ? AccentColorHex : ThemeBorderColor, 11);
+        row.ContentDescription = $"{(isCurrent ? "Сейчас играет. " : "Включить. ")}{index + 1}. {track.Title}";
+        var rowLayout = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        rowLayout.SetMargins(0, Dp(3), 0, Dp(3));
+        row.LayoutParameters = rowLayout;
+
+        var number = CreateText((index + 1).ToString("00"), 12, isCurrent);
+        number.Gravity = GravityFlags.Center;
+        number.SetTextColor(Color.ParseColor(isCurrent ? AccentColorHex : CurrentThemePalette[4]));
+        row.AddView(number, new LinearLayout.LayoutParams(Dp(36), Dp(34)));
+
+        var details = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        details.SetPadding(Dp(8), 0, Dp(4), 0);
+        if (isCurrent)
+        {
+            var status = CreateText("СЕЙЧАС ИГРАЕТ", 9, true);
+            status.SetTextColor(Color.ParseColor(AccentColorHex));
+            status.SetPadding(0, 0, 0, Dp(2));
+            details.AddView(status);
+        }
+
+        var title = CreateText(track.Title, 13, isCurrent);
+        title.SetMaxLines(2);
+        title.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
+        details.AddView(title);
+        row.AddView(details, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
+
+        var thumbnail = new ImageView(this);
+        thumbnail.SetScaleType(ImageView.ScaleType.CenterCrop);
+        thumbnail.SetImageResource(Resource.Drawable.song_note);
+        thumbnail.SetColorFilter(Color.ParseColor(isCurrent ? AccentColorHex : CurrentThemePalette[4]));
+        thumbnail.Tag = track.ThumbnailUrl;
+        thumbnail.Background = CreateRoundedBackground(
+            isCurrent ? ThemeSelectedSurfaceColor : CurrentThemePalette[0], ThemeBorderColor, 9);
+        row.AddView(thumbnail, new LinearLayout.LayoutParams(Dp(58), Dp(40)));
+        _ = LoadYouTubeThumbnailAsync(thumbnail, track.ThumbnailUrl);
+
+        return row;
     }
 
     private void PlaybackCompleted()
@@ -1791,28 +2206,6 @@ public sealed class MainActivity : Activity
             };
             target.Add(copy);
             statusMessage = "";
-        }
-        SaveState();
-        RenderPage();
-    }
-
-    private void ToggleFavorite(Station station, bool isPlaylist)
-    {
-        station.Favorite = !station.Favorite;
-        SaveState();
-        RenderPage();
-    }
-
-    private void RemoveStation(Station station, bool isPlaylist)
-    {
-        (isPlaylist ? savedState.YouTubePlaylists : savedState.Stations).Remove(station);
-        if (savedState.CurrentUrl?.Equals(station.Url, StringComparison.OrdinalIgnoreCase) == true)
-        {
-            RadioPlaybackService.Stop(this);
-            savedState.CurrentUrl = null;
-            savedState.LastStation = null;
-            savedState.CurrentYouTubeTrackId = null;
-            youTubeQueue.Clear();
         }
         SaveState();
         RenderPage();
@@ -2032,22 +2425,6 @@ public sealed class MainActivity : Activity
         parent.AddView(button, layout);
     }
 
-    private void UpdateHeaderSubtitle()
-    {
-        if (headerSubtitle == null) return;
-        var count = savedState.Stations.Count;
-        var remainder100 = count % 100;
-        var word = remainder100 is >= 11 and <= 14
-            ? "станций"
-            : (count % 10) switch
-            {
-                1 => "станция",
-                >= 2 and <= 4 => "станции",
-                _ => "станций"
-            };
-        headerSubtitle.Text = $"{count} {word}";
-    }
-
     private TextView CreateText(string text, int size, bool bold = false)
     {
         var view = new TextView(this) { Text = text, TextSize = Sp(size) };
@@ -2083,7 +2460,7 @@ public sealed class MainActivity : Activity
         return button;
     }
 
-    private void AddPlayerControl(LinearLayout parent, Button button, int width)
+    private void AddPlayerControl(LinearLayout parent, View button, int width)
     {
         var layout = new LinearLayout.LayoutParams(width, Dp(40));
         layout.SetMargins(Dp(3), 0, Dp(3), 0);
@@ -2133,4 +2510,11 @@ public sealed class MainActivity : Activity
     private string AccentColorHex => CurrentThemePalette[2];
 
     private List<Station> catalogResults = [];
+
+    private sealed class YouTubePlaybackUnavailableException(string trackId, int skippedCount)
+        : InvalidOperationException(
+            $"YouTube отклонил доступ к {skippedCount} видео (HTTP 403). В очереди больше нет доступных треков.")
+    {
+        public string TrackId { get; } = trackId;
+    }
 }

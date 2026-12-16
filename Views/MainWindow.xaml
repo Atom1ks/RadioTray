@@ -265,7 +265,7 @@
       </Grid>
       <Grid Grid.Column="2" Margin="4,0">
         <ComboBox x:Name="CountryBox" Visibility="Collapsed" SelectedIndex="0" SelectionChanged="CatalogFilterChanged" VerticalContentAlignment="Center" Height="34">
-          <ComboBoxItem Content="Все страны" Tag=""/><ComboBoxItem Content="Россия" Tag="RU"/><ComboBoxItem Content="Латвия" Tag="LV"/><ComboBoxItem Content="США" Tag="US"/><ComboBoxItem Content="Германия" Tag="DE"/><ComboBoxItem Content="Франция" Tag="FR"/><ComboBoxItem Content="Польша" Tag="PL"/><ComboBoxItem Content="Великобритания" Tag="GB"/>
+          <ComboBoxItem Content="Все страны" Tag=""/><ComboBoxItem Content="Россия" Tag="RU"/><ComboBoxItem Content="Латвия" Tag="LV"/>
         </ComboBox>
       </Grid>
       <Button x:Name="AddRadioStationButton" Grid.Column="1" Content="＋ Радио" ToolTip="Добавить радиостанцию" Click="AddRadioStationClick" Height="34" Margin="4,0" Padding="4,2" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Stretch" VerticalAlignment="Center" Background="{DynamicResource Raised}" Foreground="{DynamicResource Accent}" BorderBrush="{DynamicResource Border}" BorderThickness="1" Visibility="Collapsed"/>
